@@ -403,6 +403,49 @@ class DashboardDataTests(unittest.TestCase):
             self.assertNotIn(str(root), html)
             self.assertNotIn("SKILL.md", html)
 
+    def test_dashboard_includes_report_tab_and_syncs_threshold_and_duplicates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            copies = [
+                SkillCopy("alpha", str(root / "a" / "alpha" / "SKILL.md"), "personal", ("claude",)),
+                SkillCopy("alpha", str(root / "b" / "alpha" / "SKILL.md"), "plugin:team/p", ("claude",)),
+                SkillCopy("idle-one", str(root / "a" / "idle-one" / "SKILL.md"), "personal", ("claude",)),
+            ]
+            events = [
+                {"type": "session", "ts": (NOW - timedelta(days=5)).isoformat(), "session_id": "s0"},
+                load("alpha", "agent-read", "s1", 1),
+            ]
+            data = dashboard.build_dashboard_data(events, copies, NOW, min_days=3, min_sessions=1)
+
+            rep_30 = data["ranges"]["30d"]["report"]
+            self.assertTrue(rep_30["meetsThreshold"])
+            self.assertEqual(rep_30["minDays"], 3)
+            self.assertEqual(rep_30["minSessions"], 1)
+            self.assertEqual(rep_30["duplicates"], [{"name": "alpha", "copyCount": 2, "sources": ["personal", "plugin:team/p"]}])
+            self.assertIn("## Review candidates (not observed)", rep_30["markdown"])
+            self.assertIn("idle-one", rep_30["markdown"])
+
+            claude_rep = data["agents"]["claude"]["all"]["report"]
+            self.assertIn("# Claude skill load report", claude_rep["markdown"])
+
+            name = '</script><script>alert("xss")</script>'
+            xss_copies = [SkillCopy(name, str(root / "x" / "SKILL.md"), "personal")]
+            html = dashboard.render_html(dashboard.build_dashboard_data([load(name, "skill-tool", "s2", 1)], xss_copies, NOW))
+            self.assertIn('role="tablist"', html)
+            self.assertIn('focusgroup="tablist nomemory"', html)
+            self.assertIn('id="tab-dashboard"', html)
+            self.assertIn('id="tab-report"', html)
+            self.assertIn('id="panel-report"', html)
+            self.assertIn('hidden="until-found"', html)
+            self.assertIn("beforematch", html)
+            self.assertIn('id="copy-report-btn"', html)
+            self.assertIn('id="download-report-btn"', html)
+            self.assertNotIn("aria-controls", html)
+            self.assertNotIn("innerHTML", html)
+            self.assertNotIn("SKILL.md", html)
+            self.assertNotIn(str(root), html)
+            self.assertNotIn('</script><script>alert("xss")', html)
+
 
 if __name__ == "__main__":
     unittest.main()

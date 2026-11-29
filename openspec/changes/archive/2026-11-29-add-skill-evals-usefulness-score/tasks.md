@@ -9,7 +9,7 @@
 
 - [x] 2.1 Extend `tracker/evals.py` with scoring constants, `EvalCase.should_trigger`, `eval_file_digest` (SHA-256), `validate_eval_suite` (anti-gaming checks), `scaffold_eval_suite`, `init_eval_file`, and `LintResult.eval_issues`.
 - [x] 2.2 Implement hook/sync-verified trigger-accuracy cases in `run_skill_eval` (`skill-eval-*` temp workspaces without `<skill_instructions>`, single `sync_fn` pass, fail-closed `"no session observed"`), record `evals_digest` and trigger stats on `EvalRunResult`, and harden `build_cli_runner` with process-group timeout cleanup.
-- [x] 2.3 Implement `UsefulnessScore`, `tier_for_score`, `compute_usefulness_score`, `score_skills`, `render_usefulness_report`, and `write_usefulness_csv` with the 20-point un-evaluated cap, staleness efficacy zeroing, A/B benefit lift, trigger scaling, and low follow-through halving.
+- [x] 2.3 Implement `UsefulnessScore`, `tier_for_score`, `compute_usefulness_score`, `score_skills`, `render_usefulness_report`, and `write_usefulness_csv` with the 20-point un-evaluated cap (rigor and efficacy withheld until a fresh eval run completes), staleness zeroing, A/B benefit lift, trigger scaling, and low follow-through halving.
 - [x] 2.4 Add comprehensive unit tests in `tests/test_evals.py` covering scoring math, staleness detection, anti-gaming validation, `init_eval_file`, trigger verification, `skill-eval-*` exclusion, and Markdown/CSV rendering.
 
 ## 3. CLI, report, and dashboard integration

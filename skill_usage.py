@@ -267,6 +267,7 @@ def main(argv=None):
     rep.add_argument("--min-sessions", type=int, default=20)
     rep.add_argument("--workspace", action="append", default=[], type=Path)
     rep.add_argument("--csv", type=Path)
+    rep.add_argument("--html", type=Path, help="also write the combined dashboard + report HTML snapshot")
     rep.add_argument("--data-dir", type=Path)
     rep.add_argument("--evals-dir", type=Path, help="directory of user-authored <skill>.json eval suites")
     rep.add_argument("--agent", choices=AGENT_CHOICES, default="all", help="filter report to a specific agent")
@@ -274,6 +275,8 @@ def main(argv=None):
     rep.add_argument("--no-sync", action="store_true", help="skip automatic sync of local agent logs")
 
     dash = sub.add_parser("dashboard", help="generate a standalone skill usage dashboard")
+    dash.add_argument("--min-days", type=int, default=30)
+    dash.add_argument("--min-sessions", type=int, default=20)
     dash.add_argument("--workspace", action="append", default=[], type=Path)
     dash.add_argument("--data-dir", type=Path)
     dash.add_argument("--evals-dir", type=Path, help="directory of user-authored <skill>.json eval suites")
@@ -419,6 +422,8 @@ def main(argv=None):
                 sessions=sessions,
                 evals=eval_records,
                 evals_dir=evals_dir,
+                min_days=args.min_days,
+                min_sessions=args.min_sessions,
             )
         )
         try:
@@ -458,6 +463,27 @@ def main(argv=None):
     if args.csv:
         enough = report.meets_threshold(summary, args.min_days, args.min_sessions)
         if not _write_csv(args.csv, lambda p: report.write_csv(summary, p, enough)):
+            return 1
+    if args.html:
+        sessions = list(followthrough.collect_sessions(home, agent_filter))
+        html = dashboard.render_html(
+            dashboard.build_dashboard_data(
+                events,
+                copies,
+                now,
+                sessions=sessions,
+                evals=eval_records,
+                evals_dir=evals_dir,
+                min_days=args.min_days,
+                min_sessions=args.min_sessions,
+            )
+        )
+        try:
+            if args.html.parent:
+                args.html.parent.mkdir(parents=True, exist_ok=True)
+            args.html.write_text(html, encoding="utf-8")
+        except OSError as exc:
+            print(f"error: could not write dashboard to {args.html}: {exc}", file=sys.stderr)
             return 1
     return 0
 

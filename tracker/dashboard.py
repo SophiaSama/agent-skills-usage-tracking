@@ -133,8 +133,10 @@ def _range_data(
     ft_rows=None,
     min_follow_sessions: int = followthrough.DEFAULT_MIN_SESSIONS,
     low_follow_rate: float = followthrough.DEFAULT_LOW_RATE,
+    min_days: int = 30,
+    min_sessions: int = 20,
 ):
-    enough = report.meets_threshold(summary, 30, 20)
+    enough = report.meets_threshold(summary, min_days, min_sessions)
     ft_lookup = {r.name.lower(): r for r in ft_rows} if ft_rows is not None else None
     skills = []
     unmatched = []
@@ -201,6 +203,15 @@ def _range_data(
             missing_evals += 1
         if u_score.get("stale"):
             stale_evals += 1
+    duplicates = [
+        {
+            "name": row.name,
+            "copyCount": len(row.copies),
+            "sources": sorted({copy.source for copy in row.copies}),
+        }
+        for row in summary.rows
+        if len(row.copies) > 1
+    ]
     return {
         "summary": {
             "installedSkills": len(skills),
@@ -233,6 +244,18 @@ def _range_data(
             "scoredFollowSkills": sum(1 for skill in skills if skill["followthrough"]["sessionsScored"] > 0),
             "lowFollowSkills": sum(1 for skill in skills if skill["followthrough"]["low"]),
             "needsAttentionSkills": sum(1 for skill in skills if skill["needsAttention"]),
+        },
+        "report": {
+            "markdown": _sanitize_detail(report.render(summary, min_days, min_sessions)),
+            "days": summary.days,
+            "windowDays": summary.window_days,
+            "started": summary.first.date().isoformat() if summary.first else None,
+            "sessions": len(summary.sessions),
+            "minDays": min_days,
+            "minSessions": min_sessions,
+            "meetsThreshold": enough,
+            "merged": summary.merged,
+            "duplicates": duplicates,
         },
         "skills": skills,
         "unmatched": unmatched,
@@ -268,6 +291,8 @@ def build_dashboard_data(
     quality_by_agent=None,
     min_follow_sessions: int = followthrough.DEFAULT_MIN_SESSIONS,
     low_follow_rate: float = followthrough.DEFAULT_LOW_RATE,
+    min_days: int = 30,
+    min_sessions: int = 20,
 ):
     session_list = list(sessions) if sessions is not None else None
     all_disk_copies = [c for c in copies if inventory._is_file(Path(c.path))]
@@ -339,8 +364,8 @@ def build_dashboard_data(
         )
 
         agents_data[ag] = {
-            "30d": _range_data(recent, q_map, ft_recent, min_follow_sessions, low_follow_rate),
-            "all": _range_data(history, q_map, ft_history, min_follow_sessions, low_follow_rate),
+            "30d": _range_data(recent, q_map, ft_recent, min_follow_sessions, low_follow_rate, min_days, min_sessions),
+            "all": _range_data(history, q_map, ft_history, min_follow_sessions, low_follow_rate, min_days, min_sessions),
         }
     return {
         "ranges": agents_data["all"],
@@ -359,8 +384,11 @@ _HTML_PREFIX = '''<!doctype html>
 *{box-sizing:border-box}body{margin:0;background:var(--wash);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
 main{max-width:1320px;margin:0 auto;padding:42px 28px 64px}.eyebrow{text-transform:uppercase;letter-spacing:.14em;font-size:12px;font-weight:750;color:var(--blue)}
 h1{margin:6px 0 4px;font-size:clamp(28px,4vw,42px);letter-spacing:-.04em}.lede{margin:0;color:var(--muted)}
-.toolbar{display:flex;flex-wrap:wrap;gap:18px;align-items:center;justify-content:space-between;margin:28px 0 18px}.control-group{display:flex;gap:6px;align-items:center;flex-wrap:wrap}.control-label{font-size:12px;font-weight:700;color:var(--muted);margin-right:5px}
+.view-tabs{display:flex;overflow-x:auto;gap:4px;border-bottom:1px solid var(--line);margin:22px 0 0;scrollbar-width:none}.view-tabs::-webkit-scrollbar{display:none}[role="tab"]{position:relative;flex:none;border:0;border-radius:9px 9px 0 0;background:transparent;padding:10px 16px;color:var(--muted);font-weight:700}[role="tab"]:hover{border:0;color:var(--ink)}[role="tab"][aria-selected="true"]{color:var(--blue)}[role="tab"][aria-selected="true"]::after{content:"";position:absolute;inset:auto 0 0;border-block-end:3px solid var(--blue)}.tab-panels{display:grid}.tab-panels>[role="tabpanel"]{grid-area:1/1;min-width:0}
+.toolbar{display:flex;flex-wrap:wrap;gap:18px;align-items:center;justify-content:space-between;margin:20px 0 18px}.control-group{display:flex;gap:6px;align-items:center;flex-wrap:wrap}.control-label{font-size:12px;font-weight:700;color:var(--muted);margin-right:5px}
 button{font:inherit;color:var(--ink);background:var(--paper);border:1px solid var(--line);border-radius:9px;padding:8px 12px;cursor:pointer}button:hover{border-color:var(--blue)}button[aria-pressed="true"]{background:#eaf0fc;border-color:#9bb5e7;color:#174b9f;font-weight:700}button:focus-visible{outline:3px solid #7aa5ef;outline-offset:2px}
+.report-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.report-list{margin:8px 0 0;padding-left:20px;font-size:13px}.report-list li{margin:5px 0}.report-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0 14px}.report-pre{margin:0;padding:16px;border:1px solid var(--line);border-radius:11px;background:var(--wash);font:12.5px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;overflow-x:auto}
+@media(max-width:760px){.report-grid{grid-template-columns:1fr}}
 .cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin:18px 0 24px}.card,.panel{background:var(--paper);border:1px solid var(--line);border-radius:15px;box-shadow:var(--shadow)}.card{padding:18px 20px}.card span{display:block;color:var(--muted);font-size:13px}.card strong{display:block;margin-top:3px;font-size:29px;letter-spacing:-.03em}
 .signal-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-top:12px}.signal-stat{padding:12px 14px;border:1px solid var(--line);border-radius:11px;background:var(--wash)}.signal-stat span{display:block;color:var(--muted);font-size:12px}.signal-stat strong{display:block;margin-top:2px;font-size:22px;letter-spacing:-.02em}
 .panel{padding:22px;margin:16px 0}.panel h2{font-size:19px;margin:0 0 4px;letter-spacing:-.02em}.panel-intro{margin:0 0 16px;color:var(--muted);font-size:13px}
@@ -375,6 +403,10 @@ button{font:inherit;color:var(--ink);background:var(--paper);border:1px solid va
 <main>
 <header><div class="eyebrow">Local snapshot</div><h1>Copilot Skill Usage</h1>
 <p class="lede">Observed skill-load metadata, support-file follow-through, static quality checks, and evaluation scores alongside the inventory scanned when this dashboard was generated.</p></header>
+<div class="view-tabs" id="view-tabs" role="tablist" focusgroup="tablist nomemory" aria-label="View">
+<button type="button" role="tab" id="tab-dashboard" data-tab="dashboard" aria-selected="true" focusgroupstart>Dashboard</button>
+<button type="button" role="tab" id="tab-report" data-tab="report" aria-selected="false">Report</button>
+</div>
 <div class="toolbar">
 <div class="control-group" id="agent-control" role="group" aria-label="Agent">
 <span class="control-label">Agent</span><button type="button" data-agent="all" aria-pressed="true">All agents</button><button type="button" data-agent="copilot" aria-pressed="false">Copilot</button><button type="button" data-agent="claude" aria-pressed="false">Claude</button><button type="button" data-agent="antigravity" aria-pressed="false">Antigravity</button><button type="button" data-agent="pi" aria-pressed="false">Pi Agent</button><button type="button" data-agent="hermes" aria-pressed="false">Hermes Agent</button><button type="button" data-agent="codex" aria-pressed="false">Codex</button>
@@ -385,6 +417,8 @@ button{font:inherit;color:var(--ink);background:var(--paper);border:1px solid va
 <div class="control-group" id="filter-control" role="group" aria-label="Skill filter">
 <span class="control-label">Show</span><button type="button" data-filter="all" aria-pressed="true">All skills</button><button type="button" data-filter="observed" aria-pressed="false">Observed</button><button type="button" data-filter="not-observed" aria-pressed="false">Not observed</button><button type="button" data-filter="needs-attention" aria-pressed="false">Needs attention</button><button type="button" data-filter="evaluated" aria-pressed="false">Evaluated</button><button type="button" data-filter="missing-evals" aria-pressed="false">Missing evals</button><button type="button" data-filter="non-builtin" aria-pressed="false">Exclude built-in</button><button type="button" data-filter="unmatched" aria-pressed="false">Unmatched loads</button>
 </div></div>
+<div class="tab-panels" id="tab-panels">
+<div id="panel-dashboard" role="tabpanel" aria-labelledby="tab-dashboard">
 <section class="cards" aria-label="Summary">
 <div class="card"><span>Installed skills</span><strong id="installed-count">0</strong></div><div class="card"><span>Recorded loads</span><strong id="load-count">0</strong></div><div class="card"><span>Observed skills</span><strong id="observed-count">0</strong></div><div class="card"><span>Not observed</span><strong id="not-observed-count">0</strong></div></section>
 <section id="quality-summary-panel" class="panel" aria-label="Quality and follow-through signals"><h2>Quality &amp; follow-through signals</h2><p class="panel-intro">Static hygiene findings and post-load support-file follow-through (&lt; 30% across &gt;= 5 scored sessions) are review signals rather than task-outcome verdicts.</p>
@@ -399,6 +433,20 @@ button{font:inherit;color:var(--ink);background:var(--paper);border:1px solid va
 <div class="table-scroll"><table><thead><tr><th>Skill</th><th>Copies</th><th>Inventory sources</th><th>Agent read</th><th>User slash</th><th>Skill tool</th><th>Total</th><th>Sessions</th><th>Last load</th><th>Follow-through</th><th>Quality</th><th>Eval score</th><th>Benefit</th><th>Usefulness</th><th>Status</th></tr></thead><tbody id="skills-table"></tbody></table></div><p id="empty-filtered-table" class="empty" hidden>No inventoried skills match this filter.</p></section>
 <section id="unmatched-section" class="panel"><h2>Unmatched loads</h2><p class="panel-intro">An unmatched name has no current inventory match. It may have been removed, renamed, or be outside scanned locations; historical inventory snapshots are not retained, so the cause is unknown.</p>
 <div class="table-scroll"><table class="unmatched-table"><thead><tr><th>Recorded skill name</th><th>Loads</th><th>Load sources</th><th>Last seen</th></tr></thead><tbody id="unmatched-table"></tbody></table></div><p id="empty-unmatched" class="empty" hidden>No unmatched loads in this range.</p></section>
+</div>
+<div id="panel-report" role="tabpanel" aria-labelledby="tab-report" hidden="until-found">
+<div class="report-view">
+<section class="panel" aria-label="Coverage and review threshold"><h2>Coverage &amp; review threshold</h2><p class="panel-intro">Reflects the selected agent and time range. Inventory reflects today rather than historical availability.</p><ul id="report-meta-list" class="report-list"></ul></section>
+<div class="report-grid">
+<section class="panel" aria-label="Not observed skills"><h2 id="report-idle-heading">Not observed</h2><p class="panel-intro">Zero recorded loads in this window is a review signal rather than proof a skill is unnecessary.</p><ul id="report-idle-list" class="report-list"></ul><p id="empty-report-idle" class="empty" hidden>None.</p></section>
+<section class="panel" aria-label="Duplicate skill names"><h2>Duplicate names</h2><p class="panel-intro">Physical copies sharing a skill name across scanned locations.</p><ul id="report-dupes-list" class="report-list"></ul><p id="empty-report-dupes" class="empty" hidden>None.</p></section>
+</div>
+<section class="panel" aria-label="Markdown report"><h2>Markdown report</h2><p class="panel-intro">Full formatted load and usefulness report for the selected agent and time range.</p>
+<div class="report-actions"><button type="button" id="copy-report-btn">Copy Markdown</button><button type="button" id="download-report-btn">Download .md</button><span id="copy-report-status" class="note" aria-live="polite"></span></div>
+<pre id="report-markdown" class="report-pre"></pre></section>
+</div>
+</div>
+</div>
 <p class="footer">This file is a generated snapshot. It contains skill names and aggregate usage metadata only. No data is uploaded or refreshed automatically.</p>
 </main>
 <script id="dashboard-data" type="application/json">'''
@@ -408,9 +456,17 @@ _HTML_SUFFIX = '''</script>
 "use strict";
 const dashboardData = JSON.parse(document.getElementById("dashboard-data").textContent);
 const sourceOrder = ["agent-read", "user-slash", "skill-tool"];
+let selectedTab = "dashboard";
 let selectedAgent = "all";
 let selectedRange = "30d";
 let selectedFilter = "all";
+const hasFocusgroup = Object.hasOwn(HTMLElement.prototype, "focusGroup");
+const tabListEl = document.getElementById("view-tabs");
+const tabButtons = Array.from(tabListEl.querySelectorAll('[role="tab"]'));
+const tabPanels = {
+    dashboard: document.getElementById("panel-dashboard"),
+    report: document.getElementById("panel-report"),
+};
 
 function element(tag, className, text) {
     const node = document.createElement(tag);
@@ -589,7 +645,122 @@ function render() {
         unmatchedTable.appendChild(tr);
     }
     document.getElementById("empty-unmatched").hidden = view.unmatched.length > 0;
+    renderReport(view);
 }
+
+function renderReport(view) {
+    const rep = view.report;
+    const metaList = document.getElementById("report-meta-list");
+    metaList.replaceChildren();
+    const idleList = document.getElementById("report-idle-list");
+    idleList.replaceChildren();
+    const dupesList = document.getElementById("report-dupes-list");
+    dupesList.replaceChildren();
+    const pre = document.getElementById("report-markdown");
+    if (!rep) {
+        pre.textContent = "";
+        document.getElementById("empty-report-idle").hidden = false;
+        document.getElementById("empty-report-dupes").hidden = false;
+        return;
+    }
+    const started = rep.started || "no events recorded yet";
+    metaList.appendChild(element("li", "", "Window: " + (selectedRange === "30d" ? "last " + rep.days + " days" : "all recorded history (" + rep.days + " days)") + " (tracking started: " + started + ")"));
+    metaList.appendChild(element("li", "", "Coverage in window: " + rep.windowDays + " days, " + rep.sessions + " sessions"));
+    metaList.appendChild(element("li", "", rep.meetsThreshold ? "Coverage meets the review threshold (" + rep.minDays + " days, " + rep.minSessions + " sessions)." : "Insufficient data for review candidates: " + rep.windowDays + " of " + rep.minDays + " days, " + rep.sessions + " of " + rep.minSessions + " sessions."));
+    if (rep.merged) {
+        metaList.appendChild(element("li", "", rep.merged + " agent reads were merged into the slash load that triggered them."));
+    }
+
+    document.getElementById("report-idle-heading").textContent = rep.meetsThreshold ? "Review candidates (not observed)" : "Not observed (insufficient data)";
+    const idleSkills = view.skills.filter(s => !s.observed);
+    for (const skill of idleSkills) {
+        let text = skill.name + " (" + skill.sources.join(", ") + ")";
+        if (skill.eval) {
+            text += " — eval " + fmtPct(skill.eval.score) + ", " + fmtDelta(skill.eval.delta) + " benefit (" + (skill.usefulness || "not-observed") + ")";
+        }
+        idleList.appendChild(element("li", "", text));
+    }
+    document.getElementById("empty-report-idle").hidden = idleSkills.length > 0;
+
+    for (const dup of rep.duplicates || []) {
+        dupesList.appendChild(element("li", "", dup.name + " (" + dup.copyCount + " copies: " + dup.sources.join(", ") + ")"));
+    }
+    document.getElementById("empty-report-dupes").hidden = (rep.duplicates || []).length > 0;
+
+    pre.textContent = rep.markdown || "";
+    document.getElementById("copy-report-status").textContent = "";
+}
+
+function selectTab(tabName, shouldFocus) {
+    selectedTab = tabName === "report" ? "report" : "dashboard";
+    for (const tab of tabButtons) {
+        const isActive = tab.dataset.tab === selectedTab;
+        tab.setAttribute("aria-selected", String(isActive));
+        tab.toggleAttribute("focusgroupstart", isActive);
+        if (!hasFocusgroup) {
+            tab.tabIndex = isActive ? 0 : -1;
+        }
+        if (isActive) {
+            try {
+                tab.scrollIntoView({ block: "nearest", inline: "nearest", container: "nearest" });
+            } catch (err) {
+                tab.scrollIntoView({ block: "nearest", inline: "nearest" });
+            }
+            if (shouldFocus) tab.focus();
+        }
+    }
+    for (const [name, panel] of Object.entries(tabPanels)) {
+        panel.hidden = name === selectedTab ? false : "until-found";
+    }
+    document.getElementById("filter-control").hidden = selectedTab === "report";
+    render();
+}
+
+for (const tab of tabButtons) {
+    tab.addEventListener("click", () => selectTab(tab.dataset.tab, false));
+}
+if (!hasFocusgroup) {
+    tabListEl.addEventListener("keydown", event => {
+        const current = tabButtons.indexOf(document.activeElement);
+        if (current < 0) return;
+        let next = -1;
+        if (event.key === "ArrowRight") next = (current + 1) % tabButtons.length;
+        else if (event.key === "ArrowLeft") next = (current - 1 + tabButtons.length) % tabButtons.length;
+        else if (event.key === "Home") next = 0;
+        else if (event.key === "End") next = tabButtons.length - 1;
+        if (next >= 0) {
+            event.preventDefault();
+            selectTab(tabButtons[next].dataset.tab, true);
+        }
+    });
+}
+document.getElementById("tab-panels").addEventListener("beforematch", event => {
+    const matchedPanel = event.target.closest('[role="tabpanel"]');
+    if (!matchedPanel) return;
+    selectTab(matchedPanel.id === "panel-report" ? "report" : "dashboard", false);
+});
+document.getElementById("copy-report-btn").addEventListener("click", async () => {
+    const text = document.getElementById("report-markdown").textContent || "";
+    const status = document.getElementById("copy-report-status");
+    try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(text);
+            status.textContent = "Copied.";
+            return;
+        }
+    } catch (err) {}
+    status.textContent = "Clipboard unavailable; select text below.";
+});
+document.getElementById("download-report-btn").addEventListener("click", () => {
+    const text = document.getElementById("report-markdown").textContent || "";
+    const blob = new Blob([text], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "skill-usage-report-" + selectedAgent + "-" + selectedRange + ".md";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
 
 for (const button of document.querySelectorAll("[data-agent]")) {
     button.addEventListener("click", () => {
@@ -612,7 +783,7 @@ for (const button of document.querySelectorAll("[data-filter]")) {
         render();
     });
 }
-render();
+selectTab("dashboard", false);
 </script>
 </body>
 </html>

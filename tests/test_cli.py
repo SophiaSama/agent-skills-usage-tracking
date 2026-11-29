@@ -4,7 +4,7 @@ import io
 import json
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -599,6 +599,99 @@ class CliTests(unittest.TestCase):
                 rows = {r["skill"]: r for r in reader}
             self.assertEqual(rows["loaded-no-eval"]["usefulness_tier"], "D")
             self.assertTrue(rows["loaded-no-eval"]["eval_nudge"])
+
+    def test_report_html_and_dashboard_thresholds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            ws = root / "workspace"
+            data_dir = root / "data"
+            idle_dir = ws / ".agents" / "skills" / "idle-skill"
+            idle_dir.mkdir(parents=True)
+            (idle_dir / "SKILL.md").write_text(
+                "---\nname: idle-skill\ndescription: An idle skill for combined report and dashboard tests.\n---\n# Idle\n",
+                encoding="utf-8",
+            )
+            now = datetime.now(timezone.utc)
+            store.append_event(
+                {
+                    "type": "session",
+                    "ts": (now - timedelta(days=3)).isoformat(),
+                    "session_id": "s-old",
+                    "workspace": "workspace",
+                },
+                data_dir,
+            )
+
+            report_html = root / "nested" / "combined.html"
+            out = io.StringIO()
+            with patch("skill_usage.Path.home", return_value=home), contextlib.redirect_stdout(out):
+                rc = skill_usage.main(
+                    [
+                        "report",
+                        "--workspace",
+                        str(ws),
+                        "--data-dir",
+                        str(data_dir),
+                        "--no-sync",
+                        "--min-days",
+                        "1",
+                        "--min-sessions",
+                        "1",
+                        "--html",
+                        str(report_html),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn("# Copilot skill load report", out.getvalue())
+            self.assertTrue(report_html.is_file())
+            html = report_html.read_text(encoding="utf-8")
+            self.assertIn('id="tab-report"', html)
+            self.assertIn("## Review candidates (not observed)", html)
+            self.assertNotIn("SKILL.md", html)
+            self.assertNotIn(str(root), html)
+
+            dash_html = root / "dash.html"
+            with patch("skill_usage.Path.home", return_value=home):
+                rc_dash = skill_usage.main(
+                    [
+                        "dashboard",
+                        "--workspace",
+                        str(ws),
+                        "--data-dir",
+                        str(data_dir),
+                        "--no-sync",
+                        "--min-days",
+                        "1",
+                        "--min-sessions",
+                        "1",
+                        "--output",
+                        str(dash_html),
+                    ]
+                )
+            self.assertEqual(rc_dash, 0)
+            self.assertIn('"meetsThreshold":true', dash_html.read_text(encoding="utf-8"))
+
+            blocker = root / "blocker"
+            blocker.write_text("file", encoding="utf-8")
+            err = io.StringIO()
+            with patch("skill_usage.Path.home", return_value=home), contextlib.redirect_stdout(
+                io.StringIO()
+            ), contextlib.redirect_stderr(err):
+                rc_fail = skill_usage.main(
+                    [
+                        "report",
+                        "--workspace",
+                        str(ws),
+                        "--data-dir",
+                        str(data_dir),
+                        "--no-sync",
+                        "--html",
+                        str(blocker / "bad.html"),
+                    ]
+                )
+            self.assertEqual(rc_fail, 1)
+            self.assertIn("error: could not write dashboard to", err.getvalue())
 
 
 if __name__ == "__main__":

@@ -165,7 +165,7 @@ flowchart TD
 8. **Deduplication, Reporting & Dashboard (`tracker/report.py`, `tracker/dashboard.py`)**:
    - **Slash-Read Pairing**: A `/skill` invocation followed by an `agent-read` of the same skill within 120 seconds in the same session is merged into a single counted load in reports.
    - **Evaluation Thresholds & Usefulness**: A skill with zero observed loads is labeled `insufficient data` until tracking covers at least 30 days and 20 sessions before being flagged as a `review candidate`. When eval scores are recorded, load counts and baseline lift (`benefit_delta`) are combined into `high-value`, `under-triggered`, `low-benefit`, `neutral`, or `review-candidate`. `report` also appends a **Usefulness & eval readiness** section in Markdown and trailing `usefulness_score`, `usefulness_tier`, and `eval_nudge` columns in CSV.
-   - **Unified Dashboard**: The standalone HTML snapshot combines load counts with per-skill follow-through rates, static quality status/issue codes, A/B eval scores & benefit deltas, composite usefulness scores & tier counts, missing/stale eval nudges, and **Needs attention** / **Evaluated** / **Missing evals** filters alongside agent, time-range, and observation filters.
+   - **Unified Dashboard & Report Tab**: The standalone HTML snapshot combines load counts with per-skill follow-through rates, static quality status/issue codes, A/B eval scores & benefit deltas, composite usefulness scores & tier counts, missing/stale eval nudges, and **Needs attention** / **Evaluated** / **Missing evals** filters alongside agent, time-range, and observation filters, plus a dedicated **Report** tab displaying the full structured load report (coverage thresholds, review candidates / not-observed skills, duplicate names, and copyable/downloadable Markdown) synced with the selected agent and time range.
 
 ## Use
 
@@ -177,7 +177,7 @@ python3 skill_usage.py sync --agent codex
 # Print a unified or agent-filtered load report (automatically syncs default data dir unless --no-sync is given)
 python3 skill_usage.py report --days 30
 python3 skill_usage.py report --days 30 --agent codex
-python3 skill_usage.py report --days 90 --csv report.csv --workspace /path/to/project
+python3 skill_usage.py report --days 90 --csv report.csv --html dashboard.html --workspace /path/to/project
 
 # Analyze post-load follow-through on skill support/linked files across transcripts (stores nothing unless --csv is passed)
 python3 skill_usage.py followthrough
@@ -189,10 +189,10 @@ python3 skill_usage.py audit
 python3 skill_usage.py audit --issues-only --agent claude
 python3 skill_usage.py audit --workspace /path/to/project --csv audit.csv
 
-# Generate the standalone HTML dashboard with load counts, follow-through rates, static quality checks, and eval scores
+# Generate the standalone HTML dashboard (includes Report tab; accepts --min-days / --min-sessions)
 python3 skill_usage.py dashboard
 python3 skill_usage.py dashboard --agent codex --output codex-dashboard.html
-python3 skill_usage.py dashboard --data-dir data --workspace /path/to/project --output dashboard.html
+python3 skill_usage.py dashboard --data-dir data --workspace /path/to/project --min-days 30 --min-sessions 20 --output dashboard.html
 
 # Optional: install live hooks/extensions for Claude, Antigravity, Pi Agent, Hermes Agent, and Codex
 python3 skill_usage.py install-hooks
@@ -229,7 +229,7 @@ python3 skill_usage.py eval-record --skill my-skill --score 0.9 --baseline 0.4 -
 >   3. Inspecting synchronization feedback (prints newly synced counts per agent).
 >   4. Backfilling historical events from sessions run before hooks were installed, or capturing events from unhooked agents and events not exposed to live hooks (such as Antigravity prompt submissions).
 
-The dashboard writes a local standalone HTML snapshot (`skill-usage-dashboard.html` in the current directory by default). Open it directly in a browser and use the **Agent** selector (`All agents`, `Copilot`, `Claude`, `Antigravity`, `Pi Agent`, `Hermes Agent`, `Codex`) or **Show** filters (`All skills`, `Observed`, `Not observed`, `Needs attention`, `Evaluated`, `Missing evals`, `Exclude built-in`, `Unmatched loads`) to inspect specific agents, custom skills, static quality warnings, low follow-through skills, evaluated skills, and skills missing valid evals.
+The dashboard writes a local standalone HTML snapshot (`skill-usage-dashboard.html` in the current directory by default) with both **Dashboard** and **Report** tabs. Open it directly in a browser and use the **View** tabs (`Dashboard`, `Report`), **Agent** selector (`All agents`, `Copilot`, `Claude`, `Antigravity`, `Pi Agent`, `Hermes Agent`, `Codex`), or **Show** filters (`All skills`, `Observed`, `Not observed`, `Needs attention`, `Evaluated`, `Missing evals`, `Exclude built-in`, `Unmatched loads`) to inspect specific agents, custom skills, static quality warnings, low follow-through skills, evaluated skills, skills missing valid evals, or the full Markdown report.
 `--workspace` can be repeated to add project skill roots, `--data-dir` selects the event directory, `--agent` filters by agent (`{all,copilot,claude,antigravity,pi,hermes,codex}` for `report`, `usefulness`, `audit`, `eval`, `eval-record`, and `dashboard`; `{all,antigravity,claude,pi,hermes,codex}` for `followthrough`), and `--output` selects the HTML path. Markdown reports (`report`, `usefulness`, `followthrough`, `audit`) and the dashboard contain skill names and aggregate metadata only—never skill contents or host filesystem paths.
 
 **Interpretation caveats**: Inventory reflects the time a report or dashboard is generated. Load counts, follow-through rates, and static quality findings are review signals rather than ground-truth task outcome evaluations: “not observed” is not proof a skill is unnecessary, low follow-through can occur when `SKILL.md` alone was sufficient for the task, and static checks verify structural hygiene rather than runtime effectiveness.
