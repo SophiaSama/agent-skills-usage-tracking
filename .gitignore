@@ -5,7 +5,11 @@ __pycache__/
 # project skills used for development
 .github/skills/
 # brainstorm
-.superpowers/
+docs/superpowers/
+# specs
+openspec/
 # local output
 skill-usage-dashboard.html
 .agents/
+
+.scratch/

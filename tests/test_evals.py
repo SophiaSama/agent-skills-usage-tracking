@@ -1,6 +1,8 @@
 import csv
 import io
 import json
+import math
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -9,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import skill_usage
-from tracker import dashboard, evals, report, store
+from tracker import dashboard, evals, report, store, sync
 from tracker.inventory import SkillCopy
 
 NOW = datetime(2026, 11, 20, tzinfo=timezone.utc)
@@ -275,6 +277,542 @@ class EvalTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             records = store.read_evals(data_dir)
             self.assertEqual(len(records), 2)
+
+    def test_store_read_events_excludes_eval_workspaces_by_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            store.append_event(
+                {"type": "session", "ts": NOW.isoformat(), "session_id": "s-real", "workspace": "my-repo"},
+                data_dir,
+            )
+            store.append_event(
+                {"type": "load", "ts": NOW.isoformat(), "session_id": "s-real", "skill": "alpha", "source": "agent-read", "workspace": "my-repo"},
+                data_dir,
+            )
+            store.append_event(
+                {"type": "session", "ts": NOW.isoformat(), "session_id": "s-eval", "workspace": f"{store.EVAL_WORKSPACE_PREFIX}abc123"},
+                data_dir,
+            )
+            store.append_event(
+                {"type": "load", "ts": NOW.isoformat(), "session_id": "s-eval", "skill": "alpha", "source": "agent-read", "workspace": f"{store.EVAL_WORKSPACE_PREFIX}abc123"},
+                data_dir,
+            )
+
+            self.assertTrue(store.is_eval_event({"workspace": "skill-eval-xyz"}))
+            self.assertFalse(store.is_eval_event({"workspace": "my-repo"}))
+            self.assertFalse(store.is_eval_event({}))
+
+            default_events = store.read_events(data_dir)
+            self.assertEqual(len(default_events), 2)
+            self.assertTrue(all(e["workspace"] == "my-repo" for e in default_events))
+
+            all_events = store.read_events(data_dir, exclude_eval=False)
+            self.assertEqual(len(all_events), 4)
+
+    def test_sync_deduplicates_eval_workspace_events(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            data_dir = root / "data"
+            proj = home / ".claude" / "projects" / "eval-proj"
+            proj.mkdir(parents=True)
+            eval_cwd = str(root / f"{store.EVAL_WORKSPACE_PREFIX}dedup1")
+            (proj / "sess1.jsonl").write_text(
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "timestamp": NOW.isoformat(),
+                        "sessionId": "eval-s1",
+                        "cwd": eval_cwd,
+                        "message": {"role": "assistant", "content": []},
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            first = sync.sync_events(data_dir=data_dir, home=home, agents=("claude",))
+            second = sync.sync_events(data_dir=data_dir, home=home, agents=("claude",))
+            self.assertEqual(first["claude"], 1)
+            self.assertEqual(second["claude"], 0)
+            self.assertEqual(len(store.read_events(data_dir)), 0)
+            self.assertEqual(len(store.read_events(data_dir, exclude_eval=False)), 1)
+
+    def test_validate_eval_suite_anti_gaming_and_cases_alias(self):
+        # Valid scaffold and {"cases": [...]} alias
+        self.assertEqual(evals.validate_eval_suite(evals.scaffold_eval_suite("demo")), [])
+        self.assertEqual(
+            evals.validate_eval_suite(
+                {
+                    "cases": [
+                        {
+                            "id": "k1",
+                            "prompt": "Generate summary",
+                            "assertions": [{"type": "regex", "value": r"summary:\s+\w+"}],
+                        }
+                    ]
+                }
+            ),
+            [],
+        )
+
+        # Empty suite
+        self.assertTrue(evals.validate_eval_suite({"evals": []}))
+        self.assertTrue(evals.validate_eval_suite([]))
+
+        # Anti-gaming checks: duplicate id, leading-dash prompt, bad should_trigger,
+        # empty/whitespace assertions, empty-matching regex, invalid regex, unknown type
+        bad_suite = {
+            "evals": [
+                {
+                    "id": "dup",
+                    "prompt": "  --dangerous-flag",
+                    "should_trigger": "yes",
+                    "assertions": [
+                        {"type": "contains", "value": "   "},
+                        {"type": "not_contains", "value": ""},
+                        {"type": "regex", "pattern": ".*"},
+                        {"type": "regex", "pattern": "[unclosed"},
+                        {"type": "bogus"},
+                    ],
+                },
+                {
+                    "id": "dup",
+                    "prompt": "",
+                },
+                {
+                    "id": True,
+                    "prompt": "Valid prompt",
+                },
+            ]
+        }
+        errs = evals.validate_eval_suite(bad_suite)
+        joined = "\n".join(errs)
+        self.assertIn("must not start with '-'", joined)
+        self.assertIn("'should_trigger' must be a boolean", joined)
+        self.assertIn("contains requires non-empty", joined)
+        self.assertIn("not_contains requires non-empty", joined)
+        self.assertIn("matches empty string", joined)
+        self.assertIn("invalid regex", joined)
+        self.assertIn("invalid assertion type", joined)
+        self.assertIn("duplicate id 'dup'", joined)
+        self.assertIn("'prompt' must be a non-empty string", joined)
+        self.assertIn("'id' must be a non-empty string or integer", joined)
+
+    def test_lint_skill_populates_eval_issues_without_breaking_ok(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            copy = _make_skill(root, "lint-eval", with_evals=False)
+            eval_dir = Path(copy.path).parent / "evals"
+            eval_dir.mkdir()
+            (eval_dir / "evals.json").write_text(
+                json.dumps({"evals": [{"id": "1", "prompt": "-bad", "assertions": [{"type": "regex", "pattern": ".*"}]}]}),
+                encoding="utf-8",
+            )
+            res = evals.lint_skill(copy)
+            self.assertTrue(res.ok)
+            self.assertTrue(res.has_provider_evals)
+            self.assertEqual(len(res.eval_issues), 2)
+
+    def test_init_eval_file_create_refuse_force_and_copy_selection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            copy_with = _make_skill(root / "a", "MySkill", with_evals=True)
+            copy_without = _make_skill(root / "b", "MySkill", with_evals=False)
+
+            # Prefers copy without existing evals, case-insensitive lookup
+            created = evals.init_eval_file("myskill", [copy_with, copy_without])
+            self.assertEqual(created, Path(copy_without.path).parent / "evals" / "evals.json")
+            self.assertEqual(evals.validate_eval_suite(created), [])
+            cases = evals.load_eval_suite(created)
+            self.assertEqual(len(cases), 2)
+            self.assertEqual([c.should_trigger for c in cases], [True, False])
+
+            # Now both have evals -> refuses overwrite without force
+            with self.assertRaises(FileExistsError):
+                evals.init_eval_file("myskill", [copy_with, copy_without])
+
+            # Force overwrites first copy
+            overwritten = evals.init_eval_file("myskill", [copy_with, copy_without], force=True)
+            self.assertEqual(overwritten, Path(copy_with.path).parent / "evals" / "evals.json")
+            self.assertEqual(evals.validate_eval_suite(overwritten), [])
+
+            # Unknown skill raises FileNotFoundError when output is None
+            with self.assertRaises(FileNotFoundError):
+                evals.init_eval_file("does-not-exist", [copy_with])
+
+            # Explicit output works even when skill is not in copies
+            custom_out = root / "custom" / "out.json"
+            written = evals.init_eval_file("brand-new", [], output=custom_out)
+            self.assertEqual(written, custom_out)
+            self.assertEqual(evals.validate_eval_suite(custom_out), [])
+
+    def test_usefulness_score_math_tiers_rigor_efficacy_usage_and_caps(self):
+        # Tier boundaries
+        self.assertEqual(evals.tier_for_score(100.0), "S")
+        self.assertEqual(evals.tier_for_score(90.0), "S")
+        self.assertEqual(evals.tier_for_score(89.9), "A")
+        self.assertEqual(evals.tier_for_score(75.0), "A")
+        self.assertEqual(evals.tier_for_score(74.9), "B")
+        self.assertEqual(evals.tier_for_score(50.0), "B")
+        self.assertEqual(evals.tier_for_score(49.9), "C")
+        self.assertEqual(evals.tier_for_score(25.0), "C")
+        self.assertEqual(evals.tier_for_score(24.9), "D")
+        self.assertEqual(evals.tier_for_score(0.0), "D")
+
+        # 1. No evals -> hard-capped at 20 (Tier D) even with 50 sessions
+        no_eval = evals.compute_usefulness_score(None, None, 50)
+        self.assertEqual(no_eval.score, 20.0)
+        self.assertEqual(no_eval.tier, "D")
+        self.assertEqual(no_eval.rigor, 0.0)
+        self.assertEqual(no_eval.efficacy, 0.0)
+        self.assertEqual(no_eval.usage, 20.0)
+        self.assertEqual(no_eval.eval_status, "missing")
+        self.assertFalse(no_eval.has_evals)
+        self.assertEqual(no_eval.nudge, evals.NUDGE_MISSING)
+
+        # Low follow-through halves usage
+        low_ft = evals.compute_usefulness_score(None, None, 10, low_followthrough=True)
+        self.assertEqual(low_ft.usage, 10.0)
+        self.assertEqual(low_ft.score, 10.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Suite with cases only -> rigor withheld until run, +10 rigor after matching run
+            s_basic = root / "basic.json"
+            s_basic.write_text(json.dumps({"evals": [{"id": "1", "prompt": "Say hi"}]}), encoding="utf-8")
+            u_basic_unrun = evals.compute_usefulness_score(s_basic, None, 0)
+            self.assertEqual(u_basic_unrun.rigor, 0.0)
+            self.assertEqual(u_basic_unrun.score, 0.0)
+            self.assertEqual(u_basic_unrun.tier, "D")
+            self.assertEqual(u_basic_unrun.eval_status, "not-run")
+            self.assertTrue(u_basic_unrun.has_evals)
+            self.assertEqual(u_basic_unrun.nudge, evals.NUDGE_NOT_RUN)
+
+            u_basic = evals.compute_usefulness_score(
+                s_basic,
+                {"with_skill_rate": 0.0, "evals_digest": evals.eval_file_digest(s_basic)},
+                0,
+            )
+            self.assertEqual(u_basic.rigor, 10.0)
+            self.assertEqual(u_basic.eval_status, "evaluated")
+
+            # Suite with assertions -> rigor withheld until run, +20 rigor after matching run
+            s_assert = root / "assert.json"
+            s_assert.write_text(
+                json.dumps({"evals": [{"id": "1", "prompt": "Say hi", "assertions": [{"type": "contains", "value": "hi"}]}]}),
+                encoding="utf-8",
+            )
+            self.assertEqual(evals.compute_usefulness_score(s_assert, None, 0).rigor, 0.0)
+            u_assert = evals.compute_usefulness_score(
+                s_assert,
+                {"with_skill_rate": 0.0, "evals_digest": evals.eval_file_digest(s_assert)},
+                0,
+            )
+            self.assertEqual(u_assert.rigor, 20.0)
+
+            # Suite with assertions + negative control (+30 rigor)
+            s_full = root / "full.json"
+            s_full.write_text(json.dumps(evals.scaffold_eval_suite("demo")), encoding="utf-8")
+            digest = evals.eval_file_digest(s_full)
+
+            # Full A/B with +0.25 lift and 100% trigger -> 30 + 50 + 20 = 100 (Tier S)
+            u_s = evals.compute_usefulness_score(
+                s_full,
+                {
+                    "with_skill_rate": 1.0,
+                    "benefit_delta": 0.25,
+                    "trigger_total": 2,
+                    "trigger_rate": 1.0,
+                    "evals_digest": digest,
+                },
+                10,
+            )
+            self.assertEqual(u_s.score, 100.0)
+            self.assertEqual(u_s.tier, "S")
+            self.assertEqual(u_s.eval_status, "evaluated")
+            self.assertEqual(u_s.nudge, "")
+
+            # Zero-lift A/B -> efficacy = 30 * 1.0 + 0 = 30.0
+            u_zero_lift = evals.compute_usefulness_score(
+                s_full,
+                {"with_skill_rate": 1.0, "benefit_delta": 0.0, "evals_digest": digest},
+                10,
+            )
+            self.assertEqual(u_zero_lift.efficacy, 30.0)
+            self.assertEqual(u_zero_lift.score, 80.0)
+            self.assertEqual(u_zero_lift.tier, "A")
+
+            # Trigger penalty: trigger_rate = 0.0 halves efficacy (50 -> 25)
+            u_bad_trig = evals.compute_usefulness_score(
+                s_full,
+                {
+                    "with_skill_rate": 1.0,
+                    "benefit_delta": 0.25,
+                    "trigger_total": 2,
+                    "trigger_rate": 0.0,
+                    "evals_digest": digest,
+                },
+                0,
+            )
+            self.assertEqual(u_bad_trig.efficacy, 25.0)
+            self.assertEqual(u_bad_trig.score, 55.0)
+            self.assertEqual(u_bad_trig.tier, "B")
+
+            # Single-arm manual eval-record without on-disk suite -> rigor=10, efficacy=50*rate
+            u_manual = evals.compute_usefulness_score(None, {"with_skill_rate": 0.8}, 5)
+            self.assertEqual(u_manual.rigor, 10.0)
+            self.assertEqual(u_manual.efficacy, 40.0)
+            self.assertEqual(u_manual.usage, 10.0)
+            self.assertEqual(u_manual.score, 60.0)
+            self.assertEqual(u_manual.tier, "B")
+            self.assertTrue(u_manual.has_evals)
+
+            # to_dict contract check (no paths or SKILL.md)
+            d = u_s.to_dict()
+            self.assertEqual(
+                set(d.keys()),
+                {"score", "tier", "rigor", "efficacy", "usage", "evalStatus", "hasEvals", "stale", "nudge", "validationErrors"},
+            )
+            self.assertNotIn("SKILL.md", json.dumps(d))
+            self.assertNotIn(str(root), json.dumps(d))
+
+    def test_usefulness_staleness_invalid_suite_and_corrupt_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            suite_path = root / "evals.json"
+            suite_path.write_text(json.dumps(evals.scaffold_eval_suite("demo")), encoding="utf-8")
+            old_digest = evals.eval_file_digest(suite_path)
+
+            # Edit evals.json -> stale!
+            edited = evals.scaffold_eval_suite("demo")
+            edited["evals"][0]["prompt"] = "Updated realistic prompt"
+            suite_path.write_text(json.dumps(edited), encoding="utf-8")
+
+            stale = evals.compute_usefulness_score(
+                suite_path,
+                {"with_skill_rate": 1.0, "benefit_delta": 0.5, "evals_digest": old_digest},
+                10,
+            )
+            self.assertTrue(stale.stale)
+            self.assertEqual(stale.eval_status, "stale")
+            self.assertEqual(stale.efficacy, 0.0)
+            self.assertEqual(stale.rigor, 0.0)
+            self.assertEqual(stale.score, 20.0)
+            self.assertEqual(stale.tier, "D")
+            self.assertEqual(stale.nudge, evals.NUDGE_STALE)
+
+            # Corrupt / out-of-range eval records are ignored
+            for bad_rec in (
+                {"with_skill_rate": 1.5},
+                {"with_skill_rate": -0.1},
+                {"with_skill_rate": True},
+                {"with_skill_rate": math.nan},
+                {"with_skill_rate": math.inf},
+                {"with_skill_rate": "1.0"},
+            ):
+                res = evals.compute_usefulness_score(suite_path, bad_rec, 0)
+                self.assertEqual(res.eval_status, "not-run")
+                self.assertEqual(res.rigor, 0.0)
+                self.assertEqual(res.efficacy, 0.0)
+
+            # Invalid evals.json on disk -> invalid status, rigor=0, efficacy=0, no path leaked
+            suite_path.write_text(json.dumps({"evals": [{"id": "1", "prompt": "-bad"}]}), encoding="utf-8")
+            inv = evals.compute_usefulness_score(suite_path, {"with_skill_rate": 1.0}, 10)
+            self.assertEqual(inv.eval_status, "invalid")
+            self.assertFalse(inv.has_evals)
+            self.assertEqual(inv.rigor, 0.0)
+            self.assertEqual(inv.efficacy, 0.0)
+            self.assertEqual(inv.score, 20.0)
+            self.assertEqual(inv.nudge, evals.NUDGE_INVALID)
+            self.assertTrue(inv.validation_errors)
+            self.assertNotIn(str(root), json.dumps(inv.to_dict()))
+
+    def test_run_skill_eval_trigger_accuracy_and_no_session_observed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            copy = _make_skill(root / "skills", "trig-skill", with_evals=False)
+            eval_path = evals.init_eval_file("trig-skill", [copy])
+
+            # 1. Passing positive (load + assertion) and negative (session only, no load)
+            seen_skill_texts = []
+            seen_prefixes = []
+            sync_calls = []
+
+            def runner_ok(prompt: str, workdir: Path, skill_text: str | None) -> str:
+                seen_skill_texts.append(skill_text)
+                seen_prefixes.append(workdir.name.startswith(store.EVAL_WORKSPACE_PREFIX))
+                store.append_event(
+                    {"type": "session", "ts": NOW.isoformat(), "session_id": workdir.name, "workspace": workdir.name},
+                    data_dir,
+                )
+                if "should trigger" in prompt:
+                    store.append_event(
+                        {
+                            "type": "load",
+                            "ts": NOW.isoformat(),
+                            "session_id": workdir.name,
+                            "skill": "trig-skill",
+                            "source": "agent-read",
+                            "workspace": workdir.name,
+                        },
+                        data_dir,
+                    )
+                    return "result with TODO marker"
+                return "unrelated answer"
+
+            res = evals.run_skill_eval(
+                "trig-skill",
+                [copy],
+                runner=runner_ok,
+                runner_label="mock",
+                now=NOW,
+                data_dir=data_dir,
+                sync_fn=lambda dirs: sync_calls.append(list(dirs)),
+            )
+            self.assertEqual(seen_skill_texts, [None, None])
+            self.assertEqual(seen_prefixes, [True, True])
+            self.assertEqual(len(sync_calls), 1)
+            self.assertEqual(len(sync_calls[0]), 2)
+            self.assertEqual(res.cases_total, 2)
+            self.assertEqual(res.with_skill_passed, 2)
+            self.assertEqual(res.with_skill_rate, 1.0)
+            self.assertIsNone(res.baseline_passed)
+            self.assertIsNone(res.baseline_rate)
+            self.assertEqual(res.trigger_total, 2)
+            self.assertEqual(res.trigger_passed, 2)
+            self.assertEqual(res.trigger_rate, 1.0)
+            self.assertEqual(res.evals_digest, evals.eval_file_digest(eval_path))
+
+            rec = evals.eval_record_from_run(res)
+            self.assertEqual(rec["evals_digest"], res.evals_digest)
+            self.assertEqual(rec["trigger_passed"], 2)
+            self.assertEqual(rec["trigger_total"], 2)
+            self.assertEqual(rec["trigger_rate"], 1.0)
+
+            # 2. Missing hooks (no events written for workspaces) MUST fail even negative control!
+            empty_data = root / "empty-data"
+            res_no_hooks = evals.run_skill_eval(
+                "trig-skill",
+                [copy],
+                runner=lambda p, w, s: "TODO",
+                runner_label="mock",
+                now=NOW,
+                data_dir=empty_data,
+            )
+            self.assertEqual(res_no_hooks.trigger_total, 2)
+            self.assertEqual(res_no_hooks.trigger_passed, 0)
+            self.assertEqual(res_no_hooks.trigger_rate, 0.0)
+            self.assertEqual(res_no_hooks.with_skill_passed, 0)
+            for cr in res_no_hooks.case_results:
+                self.assertFalse(cr.with_skill.passed)
+                self.assertTrue(any("no session observed" in d for d in cr.with_skill.details))
+
+            # 3. Unexpected load on negative control fails trigger
+            bad_neg_data = root / "bad-neg-data"
+
+            def runner_overtrigger(prompt: str, workdir: Path, skill_text: str | None) -> str:
+                store.append_event(
+                    {"type": "session", "ts": NOW.isoformat(), "session_id": workdir.name, "workspace": workdir.name},
+                    bad_neg_data,
+                )
+                store.append_event(
+                    {
+                        "type": "load",
+                        "ts": NOW.isoformat(),
+                        "session_id": workdir.name,
+                        "skill": "trig-skill",
+                        "source": "agent-read",
+                        "workspace": workdir.name,
+                    },
+                    bad_neg_data,
+                )
+                return "TODO"
+
+            res_over = evals.run_skill_eval(
+                "trig-skill",
+                [copy],
+                runner=runner_overtrigger,
+                now=NOW,
+                data_dir=bad_neg_data,
+            )
+            self.assertEqual(res_over.trigger_passed, 1)
+            self.assertEqual(res_over.trigger_total, 2)
+            self.assertEqual(res_over.trigger_rate, 0.5)
+
+    def test_build_cli_runner_timeout_validation_and_process_group_kill(self):
+        with self.assertRaises(ValueError):
+            evals.build_cli_runner(runner_cmd=f"{sys.executable} -c pass", timeout=0)
+        with self.assertRaises(ValueError):
+            evals.build_cli_runner(runner_cmd=f"{sys.executable} -c pass", timeout=-5)
+
+        runner, _ = evals.build_cli_runner(
+            runner_cmd=f"{sys.executable} -c \"import time; time.sleep(10)\"",
+            timeout=0.2,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                runner("hello", Path(tmp), None)
+
+    def test_score_skills_render_usefulness_report_and_write_csv(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            copy_a = _make_skill(root, "alpha-skill", with_evals=True)
+            copy_b = _make_skill(root, "beta-skill", with_evals=False)
+            digest_a = evals.eval_file_digest(Path(copy_a.path).parent / "evals" / "evals.json")
+
+            events = [
+                {"type": "load", "ts": (NOW - timedelta(days=1)).isoformat(), "session_id": f"s{i}", "skill": "alpha-skill", "source": "agent-read"}
+                for i in range(10)
+            ] + [
+                {"type": "load", "ts": (NOW - timedelta(days=1)).isoformat(), "session_id": f"b{i}", "skill": "beta-skill", "source": "agent-read"}
+                for i in range(10)
+            ]
+            eval_records = [
+                {
+                    "type": "eval",
+                    "ts": NOW.isoformat(),
+                    "skill": "alpha-skill",
+                    "with_skill_rate": 1.0,
+                    "benefit_delta": 0.25,
+                    "evals_digest": digest_a,
+                }
+            ]
+
+            scores = evals.score_skills(
+                events,
+                [copy_a, copy_b],
+                NOW,
+                eval_records=eval_records,
+                follow_by_skill={"BETA-SKILL": True},
+            )
+            self.assertEqual(scores["alpha-skill"].score, 90.0)
+            self.assertEqual(scores["alpha-skill"].tier, "S")
+            self.assertEqual(scores["beta-skill"].score, 10.0)
+            self.assertEqual(scores["beta-skill"].tier, "D")
+            self.assertEqual(scores["beta-skill"].eval_status, "missing")
+
+            md_all = evals.render_usefulness_report(scores)
+            self.assertIn("alpha-skill", md_all)
+            self.assertIn("beta-skill", md_all)
+            self.assertLess(md_all.index("alpha-skill"), md_all.index("beta-skill"))
+            self.assertNotIn(str(root), md_all)
+            self.assertNotIn("SKILL.md", md_all)
+
+            md_missing = evals.render_usefulness_report(scores, missing_only=True)
+            self.assertNotIn("alpha-skill", md_missing)
+            self.assertIn("beta-skill", md_missing)
+            self.assertIn(evals.NUDGE_MISSING, md_missing)
+
+            csv_path = root / "usefulness.csv"
+            evals.write_usefulness_csv(scores, csv_path)
+            with open(csv_path, newline="", encoding="utf-8") as fh:
+                rows = list(csv.DictReader(fh))
+            self.assertEqual([r["skill"] for r in rows], ["alpha-skill", "beta-skill"])
+            self.assertEqual(rows[0]["tier"], "S")
+            self.assertEqual(rows[1]["eval_status"], "missing")
+            self.assertEqual(rows[1]["nudge"], evals.NUDGE_MISSING)
 
 
 if __name__ == "__main__":

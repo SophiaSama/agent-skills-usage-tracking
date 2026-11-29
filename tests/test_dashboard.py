@@ -273,6 +273,179 @@ class DashboardDataTests(unittest.TestCase):
             self.assertNotIn(str(root), html)
             self.assertNotIn("SKILL.md", html)
 
+    def test_dashboard_usefulness_scores_eval_summary_and_missing_evals_filter(self):
+        import json
+        from tracker import evals
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gold_dir = root / "skills" / "gold-skill"
+            (gold_dir / "evals").mkdir(parents=True)
+            (gold_dir / "SKILL.md").write_text(
+                "---\nname: gold-skill\ndescription: Use when validating gold skill workflows.\n---\n# Gold\n",
+                encoding="utf-8",
+            )
+            gold_eval = gold_dir / "evals" / "evals.json"
+            gold_eval.write_text(
+                json.dumps(
+                    {
+                        "skill_name": "gold-skill",
+                        "evals": [
+                            {
+                                "id": "pos",
+                                "prompt": "Run gold check",
+                                "should_trigger": True,
+                                "assertions": [{"type": "contains", "value": "GOLD_OK"}],
+                            },
+                            {
+                                "id": "neg",
+                                "prompt": "Unrelated task",
+                                "should_trigger": False,
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            gold_digest = evals.eval_file_digest(gold_eval)
+
+            stale_dir = root / "skills" / "stale-skill"
+            (stale_dir / "evals").mkdir(parents=True)
+            (stale_dir / "SKILL.md").write_text(
+                "---\nname: stale-skill\ndescription: Use when testing stale eval detection.\n---\n# Stale\n",
+                encoding="utf-8",
+            )
+            (stale_dir / "evals" / "evals.json").write_text(
+                json.dumps(
+                    {
+                        "skill_name": "stale-skill",
+                        "evals": [
+                            {
+                                "id": "c1",
+                                "prompt": "Check stale",
+                                "assertions": [{"type": "contains", "value": "OK"}],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            bare_dir = root / "skills" / "bare-skill"
+            bare_dir.mkdir(parents=True)
+            (bare_dir / "SKILL.md").write_text(
+                "---\nname: bare-skill\ndescription: Use when testing missing eval nudges.\n---\n# Bare\n",
+                encoding="utf-8",
+            )
+
+            copies = [
+                SkillCopy("gold-skill", str(gold_dir / "SKILL.md"), "personal", ("claude",)),
+                SkillCopy("stale-skill", str(stale_dir / "SKILL.md"), "personal", ("claude",)),
+                SkillCopy("bare-skill", str(bare_dir / "SKILL.md"), "personal", ("claude",)),
+            ]
+            events = [load("gold-skill", "agent-read", f"s{i}", 1 + (i % 5)) for i in range(10)]
+            eval_records = [
+                {
+                    "type": "eval",
+                    "ts": NOW.isoformat(),
+                    "skill": "gold-skill",
+                    "agent": "claude",
+                    "eval_source": "provider",
+                    "cases_total": 2,
+                    "with_skill_rate": 1.0,
+                    "baseline_rate": 0.5,
+                    "benefit_delta": 0.5,
+                    "evals_digest": gold_digest,
+                },
+                {
+                    "type": "eval",
+                    "ts": NOW.isoformat(),
+                    "skill": "stale-skill",
+                    "agent": "claude",
+                    "eval_source": "provider",
+                    "cases_total": 1,
+                    "with_skill_rate": 1.0,
+                    "baseline_rate": 0.5,
+                    "benefit_delta": 0.5,
+                    "evals_digest": "outdated-digest",
+                },
+            ]
+
+            data = dashboard.build_dashboard_data(events, copies, NOW, evals=eval_records)
+            recent = data["ranges"]["30d"]
+            ev_sum = recent["evalSummary"]
+            self.assertEqual(ev_sum["evaluatedSkills"], 2)
+            self.assertEqual(ev_sum["missingEvalsSkills"], 1)
+            self.assertEqual(ev_sum["staleEvalsSkills"], 1)
+            self.assertIsNotNone(ev_sum["avgUsefulnessScore"])
+            self.assertEqual(sum(ev_sum["tierCounts"].values()), 3)
+            self.assertEqual(ev_sum["tierCounts"]["S"], 1)
+
+            by_name = {s["name"]: s for s in recent["skills"]}
+            self.assertEqual(by_name["gold-skill"]["usefulnessScore"]["tier"], "S")
+            self.assertEqual(by_name["gold-skill"]["usefulnessScore"]["evalStatus"], "evaluated")
+            self.assertEqual(by_name["gold-skill"]["usefulnessScore"]["nudge"], "")
+            self.assertTrue(by_name["stale-skill"]["usefulnessScore"]["stale"])
+            self.assertEqual(by_name["stale-skill"]["usefulnessScore"]["evalStatus"], "stale")
+            self.assertEqual(by_name["stale-skill"]["usefulnessScore"]["nudge"], evals.NUDGE_STALE)
+            self.assertEqual(by_name["bare-skill"]["usefulnessScore"]["evalStatus"], "missing")
+            self.assertEqual(by_name["bare-skill"]["usefulnessScore"]["tier"], "D")
+            self.assertEqual(by_name["bare-skill"]["usefulnessScore"]["nudge"], evals.NUDGE_MISSING)
+
+            html = dashboard.render_html(data)
+            self.assertIn('data-filter="missing-evals"', html)
+            self.assertIn('selectedFilter === "missing-evals"', html)
+            self.assertIn("Eval readiness", html)
+            self.assertIn("Usefulness", html)
+            self.assertIn(evals.NUDGE_MISSING, html)
+            self.assertIn(evals.NUDGE_STALE, html)
+            self.assertNotIn("innerHTML", html)
+            self.assertNotIn(str(root), html)
+            self.assertNotIn("SKILL.md", html)
+
+    def test_dashboard_includes_report_tab_and_syncs_threshold_and_duplicates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            copies = [
+                SkillCopy("alpha", str(root / "a" / "alpha" / "SKILL.md"), "personal", ("claude",)),
+                SkillCopy("alpha", str(root / "b" / "alpha" / "SKILL.md"), "plugin:team/p", ("claude",)),
+                SkillCopy("idle-one", str(root / "a" / "idle-one" / "SKILL.md"), "personal", ("claude",)),
+            ]
+            events = [
+                {"type": "session", "ts": (NOW - timedelta(days=5)).isoformat(), "session_id": "s0"},
+                load("alpha", "agent-read", "s1", 1),
+            ]
+            data = dashboard.build_dashboard_data(events, copies, NOW, min_days=3, min_sessions=1)
+
+            rep_30 = data["ranges"]["30d"]["report"]
+            self.assertTrue(rep_30["meetsThreshold"])
+            self.assertEqual(rep_30["minDays"], 3)
+            self.assertEqual(rep_30["minSessions"], 1)
+            self.assertEqual(rep_30["duplicates"], [{"name": "alpha", "copyCount": 2, "sources": ["personal", "plugin:team/p"]}])
+            self.assertIn("## Review candidates (not observed)", rep_30["markdown"])
+            self.assertIn("idle-one", rep_30["markdown"])
+
+            claude_rep = data["agents"]["claude"]["all"]["report"]
+            self.assertIn("# Claude skill load report", claude_rep["markdown"])
+
+            name = '</script><script>alert("xss")</script>'
+            xss_copies = [SkillCopy(name, str(root / "x" / "SKILL.md"), "personal")]
+            html = dashboard.render_html(dashboard.build_dashboard_data([load(name, "skill-tool", "s2", 1)], xss_copies, NOW))
+            self.assertIn('role="tablist"', html)
+            self.assertIn('focusgroup="tablist nomemory"', html)
+            self.assertIn('id="tab-dashboard"', html)
+            self.assertIn('id="tab-report"', html)
+            self.assertIn('id="panel-report"', html)
+            self.assertIn('hidden="until-found"', html)
+            self.assertIn("beforematch", html)
+            self.assertIn('id="copy-report-btn"', html)
+            self.assertIn('id="download-report-btn"', html)
+            self.assertNotIn("aria-controls", html)
+            self.assertNotIn("innerHTML", html)
+            self.assertNotIn("SKILL.md", html)
+            self.assertNotIn(str(root), html)
+            self.assertNotIn('</script><script>alert("xss")', html)
+
 
 if __name__ == "__main__":
     unittest.main()

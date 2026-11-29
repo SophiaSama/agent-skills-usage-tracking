@@ -1,18 +1,24 @@
 from __future__ import annotations
 
+import csv
+import hashlib
 import json
+import math
 import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
+from tracker import store
 from tracker.inventory import SkillCopy
 
 _FRONTMATTER_RE = re.compile(r"\A---\s*\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
@@ -21,6 +27,39 @@ _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*\r?\n(.*?)\r?\n```", re.DOTALL)
 
 RunnerFn = Callable[[str, Path, str | None], str]
 JudgeFn = Callable[[str, list[str], str], tuple[bool, str]]
+
+RIGOR_POINTS = 30.0
+RIGOR_STEP = 10.0
+EFFICACY_POINTS = 50.0
+EFFICACY_PASS_POINTS = 30.0
+EFFICACY_LIFT_POINTS = 20.0
+LIFT_FULL_DELTA = 0.25
+USAGE_POINTS = 20.0
+USAGE_FULL_SESSIONS = 10
+USAGE_DAYS = 30
+TIERS = (
+    (90.0, "S"),
+    (75.0, "A"),
+    (50.0, "B"),
+    (25.0, "C"),
+    (0.0, "D"),
+)
+NUDGE_MISSING = "add evals/evals.json"
+NUDGE_NOT_RUN = "run eval to unlock score"
+NUDGE_STALE = "re-run eval (evals changed)"
+NUDGE_INVALID = "fix evals.json validation errors"
+
+VALID_ASSERTION_TYPES = frozenset(
+    {
+        "contains",
+        "not_contains",
+        "regex",
+        "file_exists",
+        "file_contains",
+        "json_valid",
+        "command",
+    }
+)
 
 DEFAULT_CLI_RUNNERS: dict[str, list[str]] = {
     "claude": ["claude", "-p", "{prompt}"],
@@ -40,6 +79,7 @@ class LintResult:
     ok: bool
     issues: list[str] = field(default_factory=list)
     has_provider_evals: bool = False
+    eval_issues: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -50,6 +90,7 @@ class EvalCase:
     assertions: list[dict] = field(default_factory=list)
     expectations: list[str] = field(default_factory=list)
     files: dict[str, str] = field(default_factory=dict)
+    should_trigger: bool | None = None
 
 
 @dataclass
@@ -85,6 +126,38 @@ class EvalRunResult:
     duration_ms: int = 0
     case_results: list[CaseResult] = field(default_factory=list)
     dry_run: bool = False
+    evals_digest: str | None = None
+    trigger_passed: int | None = None
+    trigger_total: int = 0
+    trigger_rate: float | None = None
+
+
+@dataclass(frozen=True)
+class UsefulnessScore:
+    score: float
+    tier: str
+    rigor: float
+    efficacy: float
+    usage: float
+    eval_status: str
+    has_evals: bool
+    stale: bool
+    nudge: str
+    validation_errors: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict:
+        return {
+            "score": self.score,
+            "tier": self.tier,
+            "rigor": self.rigor,
+            "efficacy": self.efficacy,
+            "usage": self.usage,
+            "evalStatus": self.eval_status,
+            "hasEvals": self.has_evals,
+            "stale": self.stale,
+            "nudge": self.nudge,
+            "validationErrors": list(self.validation_errors),
+        }
 
 
 def _parse_frontmatter(text: str) -> dict[str, str]:
@@ -108,6 +181,214 @@ def _parse_frontmatter(text: str) -> dict[str, str]:
             cleaned = ""
         meta[current_key] = cleaned
     return meta
+
+
+def eval_file_digest(path: Path) -> str | None:
+    """Return the SHA-256 hex digest of an eval suite file, or None on OSError."""
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _extract_raw_cases(data) -> tuple[list | None, str | None]:
+    if isinstance(data, dict):
+        if "evals" in data:
+            raw = data["evals"]
+        elif "cases" in data:
+            raw = data["cases"]
+        else:
+            return None, "eval suite must contain an 'evals' or 'cases' list"
+    elif isinstance(data, list):
+        raw = data
+    else:
+        return None, "eval suite must be a JSON object or list of cases"
+    if not isinstance(raw, list):
+        return None, "eval cases must be a list"
+    return raw, None
+
+
+def validate_eval_suite(path_or_data: Path | dict | list) -> list[str]:
+    """Validate an eval suite file or parsed structure, returning a list of errors."""
+    if isinstance(path_or_data, (Path, os.PathLike)):
+        try:
+            text = Path(path_or_data).read_text(encoding="utf-8")
+        except OSError:
+            return ["unreadable eval file"]
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            return [f"invalid JSON at line {exc.lineno} col {exc.colno}"]
+    else:
+        data = path_or_data
+
+    raw_cases, top_err = _extract_raw_cases(data)
+    if top_err is not None:
+        return [top_err]
+    if not raw_cases:
+        return ["eval suite must contain at least one case"]
+
+    errors: list[str] = []
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(raw_cases, start=1):
+        if not isinstance(item, dict):
+            errors.append(f"case #{idx}: must be a JSON object")
+            continue
+
+        raw_id = item.get("id")
+        label = f"#{idx}"
+        if isinstance(raw_id, bool) or not isinstance(raw_id, (str, int)):
+            errors.append(f"case #{idx}: 'id' must be a non-empty string or integer")
+        else:
+            cid = str(raw_id).strip()
+            if not cid:
+                errors.append(f"case #{idx}: 'id' must not be empty")
+            elif cid in seen_ids:
+                errors.append(f"case #{idx}: duplicate id {cid!r}")
+                label = repr(cid)
+            else:
+                seen_ids.add(cid)
+                label = repr(cid)
+
+        prompt = item.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            errors.append(f"case {label}: 'prompt' must be a non-empty string")
+        elif prompt.lstrip().startswith("-"):
+            errors.append(f"case {label}: 'prompt' must not start with '-'")
+
+        if "should_trigger" in item and not isinstance(item["should_trigger"], bool):
+            errors.append(f"case {label}: 'should_trigger' must be a boolean")
+
+        if "expectations" in item and item["expectations"] is not None:
+            if not isinstance(item["expectations"], list):
+                errors.append(f"case {label}: 'expectations' must be a list")
+
+        if "assertions" in item and item["assertions"] is not None:
+            raw_assertions = item["assertions"]
+            if not isinstance(raw_assertions, list):
+                errors.append(f"case {label}: 'assertions' must be a list")
+            else:
+                for aidx, assertion in enumerate(raw_assertions, start=1):
+                    if isinstance(assertion, str):
+                        if not assertion.strip():
+                            errors.append(
+                                f"case {label} assertion #{aidx}: string assertion must not be empty"
+                            )
+                        continue
+                    if not isinstance(assertion, dict):
+                        errors.append(f"case {label} assertion #{aidx}: must be an object")
+                        continue
+                    atype = assertion.get("type")
+                    if atype not in VALID_ASSERTION_TYPES:
+                        errors.append(
+                            f"case {label} assertion #{aidx}: invalid assertion type {atype!r}"
+                        )
+                        continue
+                    if atype in ("contains", "not_contains"):
+                        val = assertion.get("value")
+                        if not isinstance(val, str) or not val.strip():
+                            errors.append(
+                                f"case {label} assertion #{aidx}: {atype} requires non-empty non-whitespace string 'value'"
+                            )
+                    elif atype == "regex":
+                        pat = (
+                            assertion.get("pattern")
+                            if assertion.get("pattern") is not None
+                            else assertion.get("value")
+                        )
+                        if not isinstance(pat, str) or not pat.strip():
+                            errors.append(
+                                f"case {label} assertion #{aidx}: regex requires non-empty non-whitespace 'pattern'"
+                            )
+                        else:
+                            try:
+                                compiled = re.compile(pat, re.MULTILINE)
+                            except re.error as exc:
+                                errors.append(
+                                    f"case {label} assertion #{aidx}: invalid regex {pat!r}: {exc}"
+                                )
+                            else:
+                                if compiled.search("") is not None:
+                                    errors.append(
+                                        f"case {label} assertion #{aidx}: regex {pat!r} matches empty string"
+                                    )
+                    elif atype == "file_exists":
+                        rel = assertion.get("path")
+                        if not isinstance(rel, str) or not rel.strip():
+                            errors.append(
+                                f"case {label} assertion #{aidx}: file_exists requires non-empty 'path'"
+                            )
+                    elif atype == "file_contains":
+                        rel = assertion.get("path")
+                        val = assertion.get("value")
+                        if not isinstance(rel, str) or not rel.strip():
+                            errors.append(
+                                f"case {label} assertion #{aidx}: file_contains requires non-empty 'path'"
+                            )
+                        if not isinstance(val, str) or not val.strip():
+                            errors.append(
+                                f"case {label} assertion #{aidx}: file_contains requires non-empty 'value'"
+                            )
+                    elif atype == "command":
+                        cmd = assertion.get("cmd")
+                        if not isinstance(cmd, str) or not cmd.strip():
+                            errors.append(
+                                f"case {label} assertion #{aidx}: command requires non-empty 'cmd'"
+                            )
+
+    return errors
+
+
+def scaffold_eval_suite(skill_name: str) -> dict:
+    """Return a starter eval suite dict with positive and negative trigger controls."""
+    return {
+        "skill_name": skill_name,
+        "evals": [
+            {
+                "id": "trigger-1",
+                "prompt": "TODO: a realistic request that should trigger this skill",
+                "should_trigger": True,
+                "assertions": [{"type": "contains", "value": "TODO"}],
+            },
+            {
+                "id": "no-trigger-1",
+                "prompt": "TODO: an unrelated request that should not trigger this skill",
+                "should_trigger": False,
+            },
+        ],
+    }
+
+
+def init_eval_file(
+    skill_name: str,
+    copies: list[SkillCopy],
+    *,
+    output: Path | None = None,
+    force: bool = False,
+) -> Path:
+    """Create a starter evals/evals.json file for a skill."""
+    matching = [c for c in copies if c.name.lower() == skill_name.lower()]
+    canonical_name = matching[0].name if matching else skill_name
+
+    if output is not None:
+        target = Path(output)
+    else:
+        if not matching:
+            raise FileNotFoundError(f"Skill {skill_name!r} not found")
+        chosen = matching[0]
+        for copy in matching:
+            skill_dir = Path(copy.path).parent
+            if not (skill_dir / "evals" / "evals.json").is_file() and not (skill_dir / "evals.json").is_file():
+                chosen = copy
+                break
+        target = Path(chosen.path).parent / "evals" / "evals.json"
+
+    if target.exists() and not force:
+        raise FileExistsError(f"Eval file already exists: {target}")
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(scaffold_eval_suite(canonical_name), indent=2) + "\n", encoding="utf-8")
+    return target
 
 
 def lint_skill(copy: SkillCopy) -> LintResult:
@@ -141,8 +422,14 @@ def lint_skill(copy: SkillCopy) -> LintResult:
         if not (skill_dir / target).exists():
             issues.append(f"broken relative link: {target}")
 
-    has_evals = (skill_dir / "evals" / "evals.json").is_file() or (skill_dir / "evals.json").is_file()
-    return LintResult(copy.name, copy.path, len(issues) == 0, issues, has_evals)
+    eval_candidate = None
+    for candidate in (skill_dir / "evals" / "evals.json", skill_dir / "evals.json"):
+        if candidate.is_file():
+            eval_candidate = candidate
+            break
+    has_evals = eval_candidate is not None
+    eval_issues = validate_eval_suite(eval_candidate) if eval_candidate is not None else []
+    return LintResult(copy.name, copy.path, len(issues) == 0, issues, has_evals, eval_issues)
 
 
 def discover_eval_file(
@@ -188,9 +475,17 @@ def _normalize_assertions(raw_assertions) -> list[dict]:
 
 
 def load_eval_suite(path: Path) -> list[EvalCase]:
-    """Load eval cases from a JSON file (supports {'evals': [...]} or [...])."""
+    """Load eval cases from a JSON file (supports {'evals': [...]}, {'cases': [...]}, or [...])."""
     data = json.loads(path.read_text(encoding="utf-8"))
-    raw_cases = data.get("evals", []) if isinstance(data, dict) else data
+    if isinstance(data, dict):
+        if "evals" in data:
+            raw_cases = data["evals"]
+        elif "cases" in data:
+            raw_cases = data["cases"]
+        else:
+            raw_cases = []
+    else:
+        raw_cases = data
     if not isinstance(raw_cases, list):
         raise ValueError(f"Invalid eval suite format in {path}")
     cases: list[EvalCase] = []
@@ -207,6 +502,8 @@ def load_eval_suite(path: Path) -> list[EvalCase]:
         expectations = [str(x) for x in raw_exp if isinstance(x, str) and x.strip()] if isinstance(raw_exp, list) else []
         raw_files = item.get("files", {})
         files = {str(k): str(v) for k, v in raw_files.items()} if isinstance(raw_files, dict) else {}
+        raw_trigger = item.get("should_trigger")
+        should_trigger = raw_trigger if isinstance(raw_trigger, bool) else None
         cases.append(
             EvalCase(
                 case_id=case_id,
@@ -215,6 +512,7 @@ def load_eval_suite(path: Path) -> list[EvalCase]:
                 assertions=assertions,
                 expectations=expectations,
                 files=files,
+                should_trigger=should_trigger,
             )
         )
     return cases
@@ -254,7 +552,11 @@ def grade_assertions(output: str, workdir: Path, assertions: list[dict]) -> tupl
             ok = needle not in haystack
             reason = f"not_contains({val!r})"
         elif atype == "regex":
-            pattern = str(assertion.get("pattern", ""))
+            pattern = str(
+                assertion.get("pattern")
+                if assertion.get("pattern") is not None
+                else assertion.get("value", "")
+            )
             ok = bool(re.search(pattern, output, re.MULTILINE))
             reason = f"regex({pattern!r})"
         elif atype == "file_exists":
@@ -312,6 +614,9 @@ def build_cli_runner(
     timeout: int = 120,
 ) -> tuple[RunnerFn, str]:
     """Create a runner callable backed by a local agent CLI or custom command template."""
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+        raise ValueError(f"timeout must be > 0, got {timeout!r}")
+
     if runner_cmd:
         template = shlex.split(runner_cmd)
         label = template[0] if template else "custom"
@@ -339,10 +644,34 @@ def build_cli_runner(
                 f"Task:\n{prompt}"
             )
         cmd = _format_cmd_template(template, full_prompt, workdir, skill_dir, mode)
-        proc = subprocess.run(cmd, cwd=workdir, capture_output=True, text=True, timeout=timeout)
-        if proc.returncode != 0 and not proc.stdout.strip():
-            raise RuntimeError(f"Runner {label!r} exited {proc.returncode}: {proc.stderr.strip()}")
-        return proc.stdout
+        popen_kwargs: dict = {
+            "cwd": workdir,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+        }
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if os.name != "nt" and hasattr(os, "killpg"):
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            else:
+                proc.kill()
+            proc.wait()
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+            raise
+        if proc.returncode != 0 and not stdout.strip():
+            raise RuntimeError(f"Runner {label!r} exited {proc.returncode}: {stderr.strip()}")
+        return stdout
 
     return _run, label
 
@@ -370,18 +699,22 @@ def build_judge(judge_cmd: str, timeout: int = 90) -> JudgeFn:
     return _judge
 
 
+def _write_case_files(workdir: Path, files: dict[str, str]) -> None:
+    for rel, content in files.items():
+        target = workdir / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
+
 def _evaluate_arm(
     case: EvalCase,
     runner: RunnerFn,
     skill_text: str | None,
     judge: JudgeFn | None,
 ) -> ArmOutcome:
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(prefix=store.EVAL_WORKSPACE_PREFIX) as tmp:
         workdir = Path(tmp)
-        for rel, content in case.files.items():
-            target = workdir / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
+        _write_case_files(workdir, case.files)
 
         output = runner(case.prompt, workdir, skill_text)
 
@@ -411,8 +744,10 @@ def run_skill_eval(
     agent: str = "all",
     runner_label: str = "custom",
     now: datetime | None = None,
+    data_dir: Path | None = None,
+    sync_fn: Callable[[list[Path]], None] | None = None,
 ) -> EvalRunResult:
-    """Run an A/B evaluation for a skill and return structured results."""
+    """Run an A/B and/or trigger-accuracy evaluation for a skill and return structured results."""
     matching = [c for c in copies if c.name.lower() == skill_name.lower()]
     canonical_name = matching[0].name if matching else skill_name
     lint = lint_skill(matching[0]) if matching else None
@@ -424,8 +759,10 @@ def run_skill_eval(
     if found_path is None or eval_source is None:
         raise FileNotFoundError(f"No eval suite found for skill {canonical_name!r}")
 
+    evals_digest = eval_file_digest(found_path)
     cases = load_eval_suite(found_path)
     stamp = (now or datetime.now(timezone.utc)).isoformat()
+    trigger_total = sum(1 for c in cases if c.should_trigger is not None)
     if dry_run:
         return EvalRunResult(
             skill=canonical_name,
@@ -442,31 +779,128 @@ def run_skill_eval(
             benefit_delta=None,
             lint=lint,
             dry_run=True,
+            evals_digest=evals_digest,
+            trigger_passed=None,
+            trigger_total=trigger_total,
+            trigger_rate=None,
         )
 
     if runner is None:
         raise ValueError("A runner callable is required when dry_run is False")
 
     t0 = time.monotonic()
-    case_results: list[CaseResult] = []
+    ordered_results: list[CaseResult | None] = [None] * len(cases)
     with_passed = 0
+    ab_with_passed = 0
     base_passed = 0
-    for case in cases:
-        w_out = _evaluate_arm(case, runner, skill_text, judge)
-        if w_out.passed:
-            with_passed += 1
-        b_out = None
-        if run_baseline:
-            b_out = _evaluate_arm(case, runner, None, judge)
-            if b_out.passed:
-                base_passed += 1
-        case_results.append(CaseResult(case_id=case.case_id, with_skill=w_out, baseline=b_out))
+    base_total = 0
+    trigger_passed = 0
 
+    with ExitStack() as stack:
+        pending_triggers: list[tuple[int, EvalCase, Path, str]] = []
+        trigger_workdirs: list[Path] = []
+
+        for idx, case in enumerate(cases):
+            if case.should_trigger is None:
+                w_out = _evaluate_arm(case, runner, skill_text, judge)
+                if w_out.passed:
+                    with_passed += 1
+                    ab_with_passed += 1
+                b_out = None
+                if run_baseline:
+                    b_out = _evaluate_arm(case, runner, None, judge)
+                    base_total += 1
+                    if b_out.passed:
+                        base_passed += 1
+                ordered_results[idx] = CaseResult(case_id=case.case_id, with_skill=w_out, baseline=b_out)
+            else:
+                tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix=store.EVAL_WORKSPACE_PREFIX))
+                workdir = Path(tmp)
+                _write_case_files(workdir, case.files)
+                output = runner(case.prompt, workdir, None)
+                pending_triggers.append((idx, case, workdir, output))
+                trigger_workdirs.append(workdir)
+
+        if pending_triggers:
+            if sync_fn is not None:
+                sync_fn(trigger_workdirs)
+            all_events = store.read_events(data_dir, exclude_eval=False)
+            for idx, case, workdir, output in pending_triggers:
+                ws_events = [ev for ev in all_events if str(ev.get("workspace") or "") == workdir.name]
+                if not ws_events:
+                    trigger_ok = False
+                    trigger_detail = "FAIL trigger: no session observed"
+                else:
+                    loaded = any(
+                        ev.get("type") == "load"
+                        and isinstance(ev.get("skill"), str)
+                        and ev["skill"].lower() == canonical_name.lower()
+                        for ev in ws_events
+                    )
+                    if case.should_trigger:
+                        trigger_ok = loaded
+                        trigger_detail = (
+                            f"PASS trigger: skill {canonical_name!r} loaded"
+                            if loaded
+                            else f"FAIL trigger: expected skill {canonical_name!r} to load"
+                        )
+                    else:
+                        trigger_ok = not loaded
+                        trigger_detail = (
+                            f"PASS trigger: skill {canonical_name!r} not loaded"
+                            if not loaded
+                            else f"FAIL trigger: skill {canonical_name!r} unexpectedly loaded"
+                        )
+
+                if trigger_ok:
+                    trigger_passed += 1
+
+                details = [trigger_detail]
+                checks_passed = 1 if trigger_ok else 0
+                checks_total = 1
+                case_passed = trigger_ok
+
+                if case.should_trigger is True:
+                    if case.assertions:
+                        a_passed, a_total, a_details = grade_assertions(output, workdir, case.assertions)
+                        checks_passed += a_passed
+                        checks_total += a_total
+                        details.extend(a_details)
+                        case_passed = trigger_ok and (a_passed == a_total)
+                    elif (case.expectations or case.expected_output) and judge is not None:
+                        j_ok, j_reason = judge(output, case.expectations, case.expected_output)
+                        checks_passed += 1 if j_ok else 0
+                        checks_total += 1
+                        details.append(j_reason or ("PASS" if j_ok else "FAIL"))
+                        case_passed = trigger_ok and j_ok
+
+                if case_passed:
+                    with_passed += 1
+
+                w_out = ArmOutcome(
+                    passed=case_passed,
+                    checks_passed=checks_passed,
+                    checks_total=checks_total,
+                    details=details,
+                )
+                ordered_results[idx] = CaseResult(case_id=case.case_id, with_skill=w_out, baseline=None)
+
+    case_results = [r for r in ordered_results if r is not None]
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     total = len(cases)
     w_rate = round(with_passed / total, 4) if total else 0.0
-    b_rate = round(base_passed / total, 4) if (total and run_baseline) else None
-    delta = round(w_rate - b_rate, 4) if b_rate is not None else None
+    if run_baseline and base_total > 0:
+        b_rate = round(base_passed / base_total, 4)
+        ab_w_rate = round(ab_with_passed / base_total, 4) if base_total < total else w_rate
+        delta = round(ab_w_rate - b_rate, 4)
+        final_base_passed: int | None = base_passed
+    else:
+        b_rate = None
+        delta = None
+        final_base_passed = None
+
+    final_trigger_passed = trigger_passed if trigger_total > 0 else None
+    final_trigger_rate = round(trigger_passed / trigger_total, 4) if trigger_total > 0 else None
 
     return EvalRunResult(
         skill=canonical_name,
@@ -478,13 +912,17 @@ def run_skill_eval(
         cases_total=total,
         with_skill_passed=with_passed,
         with_skill_rate=w_rate,
-        baseline_passed=base_passed if run_baseline else None,
+        baseline_passed=final_base_passed,
         baseline_rate=b_rate,
         benefit_delta=delta,
         lint=lint,
         duration_ms=elapsed_ms,
         case_results=case_results,
         dry_run=False,
+        evals_digest=evals_digest,
+        trigger_passed=final_trigger_passed,
+        trigger_total=trigger_total,
+        trigger_rate=final_trigger_rate,
     )
 
 
@@ -506,4 +944,231 @@ def eval_record_from_run(result: EvalRunResult) -> dict:
         "lint_ok": result.lint.ok if result.lint else None,
         "lint_issues": len(result.lint.issues) if result.lint else 0,
         "duration_ms": result.duration_ms,
+        "evals_digest": result.evals_digest,
+        "trigger_passed": result.trigger_passed,
+        "trigger_total": result.trigger_total,
+        "trigger_rate": result.trigger_rate,
     }
+
+
+def _finite_number(value) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    fval = float(value)
+    return fval if math.isfinite(fval) else None
+
+
+def tier_for_score(value: float) -> str:
+    """Map a numeric usefulness score (0-100) to its letter tier (S/A/B/C/D)."""
+    for threshold, tier in TIERS:
+        if value >= threshold:
+            return tier
+    return TIERS[-1][1]
+
+
+def compute_usefulness_score(
+    eval_suite_path: Path | None,
+    eval_record: dict | None,
+    sessions_30d: int,
+    *,
+    low_followthrough: bool = False,
+) -> UsefulnessScore:
+    """Compute composite UsefulnessScore from eval suite rigor, eval efficacy, and 30d usage."""
+    usage = USAGE_POINTS * min(max(int(sessions_30d), 0), USAGE_FULL_SESSIONS) / USAGE_FULL_SESSIONS
+    if low_followthrough:
+        usage *= 0.5
+
+    has_valid_suite = False
+    suite_rigor = 0.0
+    current_digest: str | None = None
+
+    if eval_suite_path is not None and Path(eval_suite_path).is_file():
+        suite_path = Path(eval_suite_path)
+        errors = validate_eval_suite(suite_path)
+        if errors:
+            total = round(usage, 1)
+            return UsefulnessScore(
+                score=total,
+                tier=tier_for_score(total),
+                rigor=0.0,
+                efficacy=0.0,
+                usage=round(usage, 2),
+                eval_status="invalid",
+                has_evals=False,
+                stale=False,
+                nudge=NUDGE_INVALID,
+                validation_errors=tuple(errors),
+            )
+        has_valid_suite = True
+        current_digest = eval_file_digest(suite_path)
+        cases = load_eval_suite(suite_path)
+        if cases:
+            suite_rigor += RIGOR_STEP
+        if any(c.assertions or c.expectations for c in cases):
+            suite_rigor += RIGOR_STEP
+        if any(c.should_trigger is False for c in cases):
+            suite_rigor += RIGOR_STEP
+
+    valid_record: dict | None = None
+    rate: float | None = None
+    if isinstance(eval_record, dict):
+        parsed_rate = _finite_number(eval_record.get("with_skill_rate"))
+        if parsed_rate is not None and 0.0 <= parsed_rate <= 1.0:
+            valid_record = eval_record
+            rate = parsed_rate
+
+    rec_digest = valid_record.get("evals_digest") if valid_record is not None else None
+    is_stale = (
+        has_valid_suite
+        and valid_record is not None
+        and isinstance(rec_digest, str)
+        and bool(rec_digest)
+        and current_digest is not None
+        and rec_digest != current_digest
+    )
+
+    if is_stale:
+        rigor = 0.0
+        efficacy = 0.0
+        eval_status = "stale"
+        has_evals = True
+        stale = True
+        nudge = NUDGE_STALE
+    elif valid_record is not None and rate is not None:
+        rigor = suite_rigor if has_valid_suite else RIGOR_STEP
+        delta = _finite_number(valid_record.get("benefit_delta"))
+        if delta is not None:
+            lift_ratio = min(max(delta, 0.0) / LIFT_FULL_DELTA, 1.0)
+            efficacy = EFFICACY_PASS_POINTS * rate + EFFICACY_LIFT_POINTS * lift_ratio
+        else:
+            efficacy = EFFICACY_POINTS * rate
+        t_total = valid_record.get("trigger_total")
+        t_rate = _finite_number(valid_record.get("trigger_rate"))
+        if (
+            isinstance(t_total, int)
+            and not isinstance(t_total, bool)
+            and t_total > 0
+            and t_rate is not None
+            and 0.0 <= t_rate <= 1.0
+        ):
+            efficacy *= 0.5 + 0.5 * t_rate
+        eval_status = "evaluated"
+        has_evals = True
+        stale = False
+        nudge = ""
+    elif has_valid_suite:
+        rigor = 0.0
+        efficacy = 0.0
+        eval_status = "not-run"
+        has_evals = True
+        stale = False
+        nudge = NUDGE_NOT_RUN
+    else:
+        rigor = 0.0
+        efficacy = 0.0
+        eval_status = "missing"
+        has_evals = False
+        stale = False
+        nudge = NUDGE_MISSING
+
+    total = round(rigor + efficacy + usage, 1)
+    return UsefulnessScore(
+        score=total,
+        tier=tier_for_score(total),
+        rigor=round(rigor, 2),
+        efficacy=round(efficacy, 2),
+        usage=round(usage, 2),
+        eval_status=eval_status,
+        has_evals=has_evals,
+        stale=stale,
+        nudge=nudge,
+        validation_errors=(),
+    )
+
+
+def score_skills(
+    events: list[dict],
+    copies: list[SkillCopy],
+    now: datetime,
+    eval_records: list[dict] | None = None,
+    *,
+    evals_dir: Path | None = None,
+    agent: str | None = None,
+    follow_by_skill: dict[str, bool] | None = None,
+) -> dict[str, UsefulnessScore]:
+    """Compute UsefulnessScore for every installed skill in copies."""
+    from tracker import report
+
+    summary = report.summarize(events, copies, now, USAGE_DAYS, agent=agent, evals=eval_records)
+    follow_lower = {str(k).lower(): bool(v) for k, v in (follow_by_skill or {}).items()}
+    scores: dict[str, UsefulnessScore] = {}
+    for row in summary.rows:
+        if not row.copies:
+            continue
+        eval_path, _ = discover_eval_file(row.name, row.copies, evals_dir=evals_dir)
+        low_ft = follow_lower.get(row.name.lower(), False)
+        scores[row.name] = compute_usefulness_score(
+            eval_path,
+            row.eval_summary,
+            len(row.sessions),
+            low_followthrough=low_ft,
+        )
+    return scores
+
+
+def render_usefulness_report(scores: dict[str, UsefulnessScore], *, missing_only: bool = False) -> str:
+    """Render a privacy-safe Markdown table of skill usefulness scores."""
+    items = sorted(scores.items(), key=lambda pair: (-pair[1].score, pair[0].lower()))
+    if missing_only:
+        items = [(name, u) for name, u in items if not u.has_evals]
+
+    lines = ["# Skill usefulness scores", ""]
+    if not items:
+        lines.append("No skills missing evals." if missing_only else "No skills found.")
+        return "\n".join(lines) + "\n"
+
+    lines.append("| Skill | Score | Tier | Rigor | Efficacy | Usage | Eval status | Next step |")
+    lines.append("|---|---|---|---|---|---|---|---|")
+    for name, u in items:
+        action = u.nudge if u.nudge else "—"
+        lines.append(
+            f"| {name} | {u.score:.1f} | {u.tier} | {u.rigor:.1f} | {u.efficacy:.1f} "
+            f"| {u.usage:.1f} | {u.eval_status} | {action} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def write_usefulness_csv(scores: dict[str, UsefulnessScore], path: str | Path) -> None:
+    """Write skill usefulness scores to a CSV file sorted by score descending."""
+    items = sorted(scores.items(), key=lambda pair: (-pair[1].score, pair[0].lower()))
+    with open(path, "w", newline="", encoding="utf-8") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(
+            [
+                "skill",
+                "score",
+                "tier",
+                "rigor",
+                "efficacy",
+                "usage",
+                "eval_status",
+                "has_evals",
+                "stale",
+                "nudge",
+            ]
+        )
+        for name, u in items:
+            writer.writerow(
+                [
+                    name,
+                    u.score,
+                    u.tier,
+                    u.rigor,
+                    u.efficacy,
+                    u.usage,
+                    u.eval_status,
+                    u.has_evals,
+                    u.stale,
+                    u.nudge,
+                ]
+            )

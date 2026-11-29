@@ -7,6 +7,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 _MONTH = re.compile(r"^\d{4}-\d{2}")
+EVAL_WORKSPACE_PREFIX = "skill-eval-"
+
+
+def is_eval_event(event: dict) -> bool:
+    return isinstance(event, dict) and str(event.get("workspace") or "").startswith(EVAL_WORKSPACE_PREFIX)
 
 
 def default_data_dir() -> Path:
@@ -53,8 +58,11 @@ def append_event(record: dict, data_dir: Path | None = None) -> None:
     _append_jsonl("events", record, data_dir=data_dir)
 
 
-def read_events(data_dir: Path | None = None) -> list[dict]:
-    return _read_jsonl_glob("events-*.jsonl", data_dir=data_dir)
+def read_events(data_dir: Path | None = None, exclude_eval: bool = True) -> list[dict]:
+    events = _read_jsonl_glob("events-*.jsonl", data_dir=data_dir)
+    if exclude_eval:
+        return [ev for ev in events if not is_eval_event(ev)]
+    return events
 
 
 def append_eval(record: dict, data_dir: Path | None = None) -> None:

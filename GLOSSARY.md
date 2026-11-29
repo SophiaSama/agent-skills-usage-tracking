@@ -1,6 +1,6 @@
 # Skill Usage Tracking
 
-A personal, local-only tracker of which agent skills coding agents load across sessions, alongside on-demand follow-through and static quality review signals.
+A personal, local-only tracker of which agent skills coding agents load across sessions, alongside on-demand follow-through, static quality review signals, skill evals, and composite usefulness scoring.
 
 ## Language
 
@@ -47,3 +47,19 @@ _Avoid_: Effectiveness, success rate, compliance
 **Quality audit**:
 A static, session-independent check of inventoried skill copies covering `SKILL.md` YAML frontmatter, trigger description length and cues, `SKILL.md` line count, local markdown links, and unreferenced support files. Surfaces structural review signals rather than task outcome evaluations.
 _Avoid_: Benchmark, task eval, effectiveness score
+
+**Eval**:
+A local test suite (`evals/evals.json` or `~/.copilot/skill-usage/evals/<skill>.json`) that grades a skill via A/B task prompts (with-skill vs. baseline) and/or trigger-accuracy cases (`should_trigger: true|false`) in isolated `skill-eval-*` workspaces.
+_Avoid_: Lint, quality audit
+
+**Usefulness score**:
+A 0–100 composite score combining eval rigor (0–30, awarded once a fresh matching eval run exists), eval efficacy (0–50, scaled by trigger accuracy when present), and 30-day usage adjusted for low follow-through (0–20); skills without a fresh valid eval run are hard-capped at 20.
+_Avoid_: Popularity, load count
+
+**Tier**:
+A letter band derived from a skill's usefulness score: `S` (`>= 90`), `A` (`>= 75`), `B` (`>= 50`), `C` (`>= 25`), or `D` (`< 25`; includes all skills lacking a fresh valid eval run).
+_Avoid_: Grade, rank
+
+**Stale eval**:
+A recorded eval result whose stored `evals_digest` (SHA-256 of the eval suite file) no longer matches the current `evals.json` on disk, zeroing rigor and efficacy until the eval suite is re-run.
+_Avoid_: Expired eval, failed eval
