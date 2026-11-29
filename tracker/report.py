@@ -44,6 +44,7 @@ class Row:
     agents: set = field(default_factory=set)
     by_agent: dict = field(default_factory=dict)
     eval_summary: dict | None = None
+    usefulness_score: object | None = None
 
     @property
     def total(self):
@@ -64,15 +65,54 @@ class Summary:
     has_evals: bool = False
 
 
-def summarize(events, copies, now, days, agent: str | None = None, evals: list[dict] | None = None):
-    return _summarize(events, copies, now, days, agent=agent, evals=evals)
+def summarize(
+    events,
+    copies,
+    now,
+    days,
+    agent: str | None = None,
+    evals: list[dict] | None = None,
+    usefulness_scores: dict | None = None,
+):
+    return _summarize(
+        events,
+        copies,
+        now,
+        days,
+        agent=agent,
+        evals=evals,
+        usefulness_scores=usefulness_scores,
+    )
 
 
-def summarize_all(events, copies, now, agent: str | None = None, evals: list[dict] | None = None):
-    return _summarize(events, copies, now, None, agent=agent, evals=evals)
+def summarize_all(
+    events,
+    copies,
+    now,
+    agent: str | None = None,
+    evals: list[dict] | None = None,
+    usefulness_scores: dict | None = None,
+):
+    return _summarize(
+        events,
+        copies,
+        now,
+        None,
+        agent=agent,
+        evals=evals,
+        usefulness_scores=usefulness_scores,
+    )
 
 
-def _summarize(events, copies, now, days, agent: str | None = None, evals: list[dict] | None = None):
+def _summarize(
+    events,
+    copies,
+    now,
+    days,
+    agent: str | None = None,
+    evals: list[dict] | None = None,
+    usefulness_scores: dict | None = None,
+):
     if agent is not None and agent != "all":
         events = [e for e in events if event_agent(e) == agent]
         copies = [c for c in copies if agent in getattr(c, "agents", ("copilot",))]
@@ -125,12 +165,19 @@ def _summarize(events, copies, now, days, agent: str | None = None, evals: list[
             row.last = stamp
 
     latest_evals = store.latest_evals_by_skill(evals or [], agent=agent)
+    u_lower = {k.lower(): v for k, v in usefulness_scores.items()} if usefulness_scores else {}
     has_evals = False
     for row in by_name.values():
         ev = latest_evals.get(row.name.lower())
         if ev is not None:
             row.eval_summary = ev
             has_evals = True
+        if usefulness_scores:
+            u = usefulness_scores.get(row.name)
+            if u is None:
+                u = u_lower.get(row.name.lower())
+            if u is not None:
+                row.usefulness_score = u
 
     rows = sorted(by_name.values(), key=lambda r: (-r.total, r.name))
     window_days = min(days, coverage_days) if days is not None else coverage_days
@@ -278,6 +325,29 @@ def render(summary, min_days, min_sessions):
     unmatched = [r for r in summary.rows if r.total and not r.copies]
     out += ["", "## Unmatched loads (no inventory entry)", ""]
     out += [f"- {r.name}: {r.total} loads" for r in unmatched] or ["None."]
+
+    scored_rows = [r for r in summary.rows if r.usefulness_score is not None]
+    if scored_rows:
+        tier_counts = {t: 0 for t in ("S", "A", "B", "C", "D")}
+        for r in scored_rows:
+            tier = getattr(r.usefulness_score, "tier", None)
+            if tier in tier_counts:
+                tier_counts[tier] += 1
+        tier_line = ", ".join(f"{t}: {tier_counts[t]}" for t in ("S", "A", "B", "C", "D"))
+        out += ["", "## Usefulness & eval readiness", ""]
+        out.append(f"- Tiers: {tier_line}")
+        needs_eval = [
+            r
+            for r in scored_rows
+            if r.total and getattr(r.usefulness_score, "eval_status", "") in ("missing", "stale", "invalid", "not-run")
+        ]
+        if needs_eval:
+            out.append("- Loaded skills needing eval attention:")
+            for r in needs_eval:
+                u = r.usefulness_score
+                out.append(f"  - {r.name} ({u.score}/100, Tier {u.tier}): {u.nudge}")
+        else:
+            out.append("- No loaded skills need eval attention.")
     return "\n".join(out) + "\n"
 
 
@@ -303,6 +373,9 @@ def write_csv(summary, path, enough):
                 "eval_source",
                 "usefulness",
                 "last_eval",
+                "usefulness_score",
+                "usefulness_tier",
+                "eval_nudge",
             ]
         )
         for r in summary.rows:
@@ -311,6 +384,7 @@ def write_csv(summary, path, enough):
             else:
                 status = "review-candidate" if enough else "not-observed"
             ev = r.eval_summary or {}
+            u = r.usefulness_score
             writer.writerow(
                 [
                     r.name,
@@ -330,5 +404,8 @@ def write_csv(summary, path, enough):
                     ev.get("eval_source", ""),
                     usefulness_label(r, enough),
                     ev.get("ts", ""),
+                    u.score if u is not None else "",
+                    u.tier if u is not None else "",
+                    u.nudge if u is not None else "",
                 ]
             )

@@ -337,6 +337,269 @@ class CliTests(unittest.TestCase):
             self.assertNotIn(str(root), html)
             self.assertNotIn("SKILL.md", html)
 
+    def test_eval_init_creates_refuses_overwrite_supports_force_and_errors_on_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            ws = root / "workspace"
+            skill_dir = ws / ".agents" / "skills" / "demo-skill"
+            skill_dir.mkdir(parents=True)
+            (skill_dir / "SKILL.md").write_text(
+                "---\nname: demo-skill\ndescription: Use when running demo skill tasks.\n---\n# Demo\n",
+                encoding="utf-8",
+            )
+
+            out = io.StringIO()
+            with patch("skill_usage.Path.home", return_value=home), contextlib.redirect_stdout(out):
+                rc = skill_usage.main(["eval-init", "demo-skill", "--workspace", str(ws)])
+            self.assertEqual(rc, 0)
+            eval_path = skill_dir / "evals" / "evals.json"
+            self.assertTrue(eval_path.is_file())
+            self.assertIn(str(eval_path), out.getvalue())
+
+            # Refuses overwrite without --force
+            err = io.StringIO()
+            with patch("skill_usage.Path.home", return_value=home), contextlib.redirect_stderr(err):
+                rc_dup = skill_usage.main(["eval-init", "demo-skill", "--workspace", str(ws)])
+            self.assertEqual(rc_dup, 1)
+            self.assertIn("error:", err.getvalue())
+
+            # Overwrites with --force
+            out_force = io.StringIO()
+            with patch("skill_usage.Path.home", return_value=home), contextlib.redirect_stdout(out_force):
+                rc_force = skill_usage.main(["eval-init", "demo-skill", "--workspace", str(ws), "--force"])
+            self.assertEqual(rc_force, 0)
+
+            # Unknown skill fails with exit 1
+            err_missing = io.StringIO()
+            with patch("skill_usage.Path.home", return_value=home), contextlib.redirect_stderr(err_missing):
+                rc_missing = skill_usage.main(["eval-init", "no-such-skill", "--workspace", str(ws)])
+            self.assertEqual(rc_missing, 1)
+            self.assertIn("error:", err_missing.getvalue())
+
+    def test_usefulness_cli_markdown_missing_only_json_csv_and_write_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            ws = root / "workspace"
+            data_dir = root / "data"
+
+            evaled_dir = ws / ".agents" / "skills" / "evaled-skill"
+            (evaled_dir / "evals").mkdir(parents=True)
+            (evaled_dir / "SKILL.md").write_text(
+                "---\nname: evaled-skill\ndescription: Use when testing evaluated skills.\n---\n# Evaled\n",
+                encoding="utf-8",
+            )
+            (evaled_dir / "evals" / "evals.json").write_text(
+                json.dumps(
+                    {
+                        "skill_name": "evaled-skill",
+                        "evals": [
+                            {
+                                "id": "p1",
+                                "prompt": "Run evaled task",
+                                "should_trigger": True,
+                                "assertions": [{"type": "contains", "value": "OK"}],
+                            },
+                            {
+                                "id": "n1",
+                                "prompt": "Unrelated prompt",
+                                "should_trigger": False,
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            store.append_eval(
+                {
+                    "type": "eval",
+                    "ts": datetime.now(timezone.utc).isoformat(),
+                    "skill": "evaled-skill",
+                    "agent": "all",
+                    "eval_source": "provider",
+                    "cases_total": 2,
+                    "with_skill_rate": 1.0,
+                    "baseline_rate": 0.5,
+                    "benefit_delta": 0.5,
+                },
+                data_dir,
+            )
+
+            bare_dir = ws / ".agents" / "skills" / "bare-skill"
+            bare_dir.mkdir(parents=True)
+            (bare_dir / "SKILL.md").write_text(
+                "---\nname: bare-skill\ndescription: Use when testing missing eval skills.\n---\n# Bare\n",
+                encoding="utf-8",
+            )
+
+            # Markdown report + CSV
+            csv_path = root / "nested" / "usefulness.csv"
+            md_out = io.StringIO()
+            with patch("skill_usage.Path.home", return_value=home), contextlib.redirect_stdout(md_out):
+                rc = skill_usage.main(
+                    [
+                        "usefulness",
+                        "--workspace",
+                        str(ws),
+                        "--data-dir",
+                        str(data_dir),
+                        "--no-sync",
+                        "--csv",
+                        str(csv_path),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            md = md_out.getvalue()
+            self.assertIn("evaled-skill", md)
+            self.assertIn("bare-skill", md)
+            self.assertNotIn(str(root), md)
+            self.assertTrue(csv_path.is_file())
+            with open(csv_path, encoding="utf-8", newline="") as fh:
+                csv_rows = {r["skill"]: r for r in csv.DictReader(fh)}
+            self.assertEqual(set(csv_rows), {"evaled-skill", "bare-skill"})
+
+            # --missing-only
+            miss_out = io.StringIO()
+            with patch("skill_usage.Path.home", return_value=home), contextlib.redirect_stdout(miss_out):
+                rc_miss = skill_usage.main(
+                    [
+                        "usefulness",
+                        "--workspace",
+                        str(ws),
+                        "--data-dir",
+                        str(data_dir),
+                        "--no-sync",
+                        "--missing-only",
+                    ]
+                )
+            self.assertEqual(rc_miss, 0)
+            self.assertIn("bare-skill", miss_out.getvalue())
+            self.assertNotIn("evaled-skill", miss_out.getvalue())
+
+            # --json
+            json_out = io.StringIO()
+            with patch("skill_usage.Path.home", return_value=home), contextlib.redirect_stdout(json_out):
+                rc_json = skill_usage.main(
+                    [
+                        "usefulness",
+                        "--workspace",
+                        str(ws),
+                        "--data-dir",
+                        str(data_dir),
+                        "--no-sync",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc_json, 0)
+            parsed = json.loads(json_out.getvalue())
+            by_name = {item["skill"]: item for item in parsed}
+            self.assertEqual(by_name["evaled-skill"]["evalStatus"], "evaluated")
+            self.assertEqual(by_name["bare-skill"]["evalStatus"], "missing")
+            self.assertEqual(by_name["bare-skill"]["tier"], "D")
+
+            # CSV write error
+            blocker = root / "blocker"
+            blocker.write_text("file", encoding="utf-8")
+            err = io.StringIO()
+            with patch("skill_usage.Path.home", return_value=home), contextlib.redirect_stdout(
+                io.StringIO()
+            ), contextlib.redirect_stderr(err):
+                rc_err = skill_usage.main(
+                    [
+                        "usefulness",
+                        "--workspace",
+                        str(ws),
+                        "--data-dir",
+                        str(data_dir),
+                        "--no-sync",
+                        "--csv",
+                        str(blocker / "out.csv"),
+                    ]
+                )
+            self.assertEqual(rc_err, 1)
+            self.assertIn("error: could not write CSV to", err.getvalue())
+
+    def test_eval_lint_only_nudges_missing_and_invalid_evals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            ws = root / "workspace"
+
+            bare_dir = ws / ".agents" / "skills" / "bare-skill"
+            bare_dir.mkdir(parents=True)
+            (bare_dir / "SKILL.md").write_text(
+                "---\nname: bare-skill\ndescription: A well-described skill without evals yet.\n---\n# Bare\n",
+                encoding="utf-8",
+            )
+
+            bad_dir = ws / ".agents" / "skills" / "bad-eval-skill"
+            (bad_dir / "evals").mkdir(parents=True)
+            (bad_dir / "SKILL.md").write_text(
+                "---\nname: bad-eval-skill\ndescription: A skill with an invalid eval suite file.\n---\n# Bad\n",
+                encoding="utf-8",
+            )
+            (bad_dir / "evals" / "evals.json").write_text('{"evals": []}', encoding="utf-8")
+
+            out = io.StringIO()
+            with patch("skill_usage.Path.home", return_value=home), contextlib.redirect_stdout(out):
+                rc = skill_usage.main(["eval", "--lint-only", "--workspace", str(ws)])
+            self.assertEqual(rc, 0)
+            text = out.getvalue()
+            self.assertIn("bare-skill: OK [missing evals: run 'skill_usage.py eval-init bare-skill']", text)
+            self.assertIn("bad-eval-skill: OK [invalid evals:", text)
+
+    def test_report_cli_includes_usefulness_section_and_csv_columns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            ws = root / "workspace"
+            data_dir = root / "data"
+            skill_dir = ws / ".agents" / "skills" / "loaded-no-eval"
+            skill_dir.mkdir(parents=True)
+            (skill_dir / "SKILL.md").write_text(
+                "---\nname: loaded-no-eval\ndescription: A loaded skill that still needs evals.\n---\n# Loaded\n",
+                encoding="utf-8",
+            )
+            store.append_event(
+                {
+                    "type": "load",
+                    "ts": datetime.now(timezone.utc).isoformat(),
+                    "session_id": "s1",
+                    "workspace": "workspace",
+                    "skill": "loaded-no-eval",
+                    "source": "agent-read",
+                },
+                data_dir,
+            )
+
+            csv_path = root / "report.csv"
+            out = io.StringIO()
+            with patch("skill_usage.Path.home", return_value=home), contextlib.redirect_stdout(out):
+                rc = skill_usage.main(
+                    [
+                        "report",
+                        "--workspace",
+                        str(ws),
+                        "--data-dir",
+                        str(data_dir),
+                        "--no-sync",
+                        "--csv",
+                        str(csv_path),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn("## Usefulness & eval readiness", out.getvalue())
+            self.assertIn("loaded-no-eval", out.getvalue())
+            with open(csv_path, encoding="utf-8", newline="") as fh:
+                reader = csv.DictReader(fh)
+                self.assertIn("usefulness_score", reader.fieldnames)
+                self.assertIn("usefulness_tier", reader.fieldnames)
+                self.assertIn("eval_nudge", reader.fieldnames)
+                rows = {r["skill"]: r for r in reader}
+            self.assertEqual(rows["loaded-no-eval"]["usefulness_tier"], "D")
+            self.assertTrue(rows["loaded-no-eval"]["eval_nudge"])
+
 
 if __name__ == "__main__":
     unittest.main()

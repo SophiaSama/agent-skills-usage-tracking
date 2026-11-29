@@ -1,6 +1,6 @@
 # Agent Skill Usage Tracker
 
-Local-only tracker and review toolkit for coding agent skills across **GitHub Copilot**, **Claude**, **Antigravity**, **Pi Agent**, **Hermes Agent**, and **Codex**. Tracks which skills agents load across sessions and complements load counts with on-demand **follow-through** transcript analysis, **static quality audits** (`SKILL.md` frontmatter, trigger descriptions, progressive disclosure, broken links, and unreferenced support files), and **A/B skill evaluations**. Load counts, follow-through rates, and static checks are review signals for maintaining your skill library—not ground-truth evaluations of task outcomes unless paired with explicit A/B eval suites. See [docs/design.md](docs/design.md) and [GLOSSARY.md](GLOSSARY.md).
+Local-only tracker and review toolkit for coding agent skills across **GitHub Copilot**, **Claude**, **Antigravity**, **Pi Agent**, **Hermes Agent**, and **Codex**. Tracks which skills agents load across sessions and complements load counts with on-demand **follow-through** transcript analysis, **static quality audits** (`SKILL.md` frontmatter, trigger descriptions, progressive disclosure, broken links, and unreferenced support files), **A/B and trigger-accuracy skill evaluations**, and a **composite usefulness score & tier** (0–100, S/A/B/C/D). Load counts, follow-through rates, and static checks are review signals for maintaining your skill library—not ground-truth evaluations of task outcomes unless paired with explicit, valid eval suites. See [docs/design.md](docs/design.md) and [GLOSSARY.md](GLOSSARY.md).
 
 ## Supported Agents
 
@@ -73,14 +73,14 @@ flowchart TD
         direction TB
         FollowThrough["Follow-Through Analysis (followthrough.py)"]
         StaticAudit["Static Quality Audit (quality.py)"]
-        EvalRunner["A/B Eval Runner and Lint (evals.py)"]
+        EvalRunner["A/B & Trigger Evals, Lint, Usefulness Score (evals.py)"]
     end
 
     subgraph Presentation ["Reporting and Dashboard (report.py, dashboard.py)"]
         direction TB
         Dedupe["Pair Deduplication (absorb agent-read within 120s of slash)"]
-        Thresholds["Review Signals (load window, usefulness, low follow-through, static issues)"]
-        CLI["CLI Reports (report, followthrough, audit, eval)"]
+        Thresholds["Review Signals (load window, usefulness score/tier, low follow-through, static issues)"]
+        CLI["CLI Reports (report, usefulness, followthrough, audit, eval, eval-init)"]
         CSV["CSV Exports"]
         HTML["Standalone Dashboard (HTML)"]
     end
@@ -141,6 +141,7 @@ flowchart TD
 3. **Local Storage (`tracker/store.py`)**:
    - Appends compact JSON lines into monthly files (`~/.copilot/skill-usage/data/events-YYYY-MM.jsonl` and `evals-YYYY-MM.jsonl`).
    - Stores metadata only (`ts`, `session_id`, `workspace` folder name, `agent`, `skill`, `path`, `source`, and aggregate eval scores). Never stores prompt contents, model reasoning, or file contents.
+   - `read_events` excludes `skill-eval-*` temporary workspaces by default so benchmark runs never pollute usage counts (while log sync and trigger-eval verification inspect them with `exclude_eval=False`).
 4. **Inventory Discovery (`tracker/inventory.py`)**:
    - Scans personal dirs, workspace project roots, plugin directories, and built-ins.
    - Tracks each copy with its scope tag (`personal`, `project`, `builtin:<agent>`, `plugin:<pkg>`) and aggregates duplicate skill copies without double-counting.
@@ -151,14 +152,20 @@ flowchart TD
 6. **Static Quality Audit (`tracker/quality.py`)**:
    - Evaluates all inventoried skill copies directly on disk using Python stdlib only, working even with zero recorded sessions and for `SKILL.md`-only skills.
    - Checks YAML frontmatter (`missing-frontmatter`, `missing-name`, `missing-description`), trigger description quality (`weak-description`, `overlong-description` > 1024 chars), progressive disclosure (`oversized-skill-md` > 500 lines), local markdown references (`broken-link`), and support file discoverability (`unreferenced-file` info findings). Markdown output and dashboard payloads never contain host filesystem paths.
-7. **Skill Evaluations & Lint (`tracker/evals.py`)**:
-   - **Eval Discovery**: Looks for user-authored suites in `~/.copilot/skill-usage/evals/<skill>.json` (`$SKILL_USAGE_EVALS`) first, then provider-bundled `evals/evals.json` (or `evals.json`) inside each skill folder.
-   - **A/B Runner**: Runs each prompt with the skill instructions (`with-skill`) and without (`baseline`) in isolated temp directories using a local agent CLI (`claude`, `codex`, `copilot`, `gemini`, `pi`, `hermes`) or `--runner-cmd`, grading deterministic assertions (`contains`, `not_contains`, `regex`, `file_exists`, `file_contains`, `json_valid`, `command`) or an optional `--judge-cmd`.
-   - **Static Health Lint**: Quick `eval --lint-only` checks for `SKILL.md` frontmatter (`name`, `description`) and relative links alongside bundled eval discovery.
+7. **Skill Evaluations, Trigger Checks & Usefulness Scoring (`tracker/evals.py`)**:
+   - **Eval Discovery & Scaffolding**: Looks for user-authored suites in `~/.copilot/skill-usage/evals/<skill>.json` (`$SKILL_USAGE_EVALS`) first, then provider-bundled `evals/evals.json` (or `evals.json`) inside each skill folder. `eval-init <skill>` creates a starter `<skill>/evals/evals.json` with a positive trigger+assertion case and a negative trigger control (refusing to overwrite unless `--force` is passed).
+   - **A/B & Trigger-Accuracy Runner**: Runs standard prompts with the skill instructions (`with-skill`) and without (`baseline`) in isolated temp directories using a local agent CLI (`claude`, `codex`, `copilot`, `gemini`, `pi`, `hermes`) or `--runner-cmd`, grading deterministic assertions (`contains`, `not_contains`, `regex`, `file_exists`, `file_contains`, `json_valid`, `command`) or an optional `--judge-cmd`. Cases with optional `should_trigger: true|false` run in uniquely named `skill-eval-*` temp workspaces *without* injecting `<skill_instructions>`, sync agent logs once, and verify observed hook/sync load events—failing as `no session observed` if no session event was recorded for that workspace. *(Known limitation: agents whose recorded events lack a `cwd`/`workspace`, such as Hermes `.usage.json` loads, cannot be used for trigger cases and fail with `no session observed`.)*
+   - **Eval Integrity & Staleness**: Anti-gaming validation rejects empty/whitespace assertions, regexes that match `""` or fail to compile, duplicate case IDs, and prompts starting with `-`. Every run stores `evals_digest` (the SHA-256 of `evals.json`); editing the suite marks prior results **stale** and zeroes rigor and efficacy until re-run.
+   - **Composite Usefulness Score & Tier (0–100, S/A/B/C/D)**:
+     - **Rigor (0–30)** (awarded only once a fresh, matching eval run completes): `+10` valid eval suite (`>= 1` case passing anti-gaming validation), `+10` non-trivial assertions or expectations, `+10` negative trigger control (`should_trigger: false`). Manual `eval-record` entries without an on-disk suite receive `10` rigor.
+     - **Efficacy (0–50)**: For A/B runs with `benefit_delta`, `30 * with_skill_rate + 20 * min(max(benefit_delta, 0) / 0.25, 1.0)`; for single-arm runs, `50 * with_skill_rate`. Scaled by `0.5 + 0.5 * trigger_rate` when trigger cases are present, and zeroed if results are missing, unrun, or stale (`evals_digest` mismatch).
+     - **Usage (0–20)**: `20 * min(sessions_30d, 10) / 10`, halved if follow-through is flagged `low` (`< 30%` across `>= 5` scored sessions).
+     - **Tiers**: `S >= 90`, `A >= 75`, `B >= 50`, `C >= 25`, `D < 25`. Skills without a fresh, valid eval run (`missing`, `invalid`, `not-run`, or `stale`) receive `0` rigor and `0` efficacy and are hard-capped at **20 (Tier D)**.
+   - **Static Health Lint**: Quick `eval --lint-only` checks `SKILL.md` frontmatter (`name`, `description`) and relative links, and flags missing or invalid provider evals with an actionable `eval-init` nudge.
 8. **Deduplication, Reporting & Dashboard (`tracker/report.py`, `tracker/dashboard.py`)**:
    - **Slash-Read Pairing**: A `/skill` invocation followed by an `agent-read` of the same skill within 120 seconds in the same session is merged into a single counted load in reports.
-   - **Evaluation Thresholds & Usefulness**: A skill with zero observed loads is labeled `insufficient data` until tracking covers at least 30 days and 20 sessions before being flagged as a `review candidate`. When eval scores are recorded, load counts and baseline lift (`benefit_delta`) are combined into `high-value`, `under-triggered`, `low-benefit`, `neutral`, or `review-candidate`.
-   - **Unified Dashboard**: The standalone HTML snapshot combines load counts with per-skill follow-through rates, static quality status/issue codes, A/B eval scores & benefit deltas, and **Needs attention** / **Evaluated** filters alongside agent, time-range, and observation filters.
+   - **Evaluation Thresholds & Usefulness**: A skill with zero observed loads is labeled `insufficient data` until tracking covers at least 30 days and 20 sessions before being flagged as a `review candidate`. When eval scores are recorded, load counts and baseline lift (`benefit_delta`) are combined into `high-value`, `under-triggered`, `low-benefit`, `neutral`, or `review-candidate`. `report` also appends a **Usefulness & eval readiness** section in Markdown and trailing `usefulness_score`, `usefulness_tier`, and `eval_nudge` columns in CSV.
+   - **Unified Dashboard**: The standalone HTML snapshot combines load counts with per-skill follow-through rates, static quality status/issue codes, A/B eval scores & benefit deltas, composite usefulness scores & tier counts, missing/stale eval nudges, and **Needs attention** / **Evaluated** / **Missing evals** filters alongside agent, time-range, and observation filters.
 
 ## Use
 
@@ -191,12 +198,22 @@ python3 skill_usage.py dashboard --data-dir data --workspace /path/to/project --
 python3 skill_usage.py install-hooks
 python3 skill_usage.py install-hooks --agent codex
 
-# Static health lint across installed skills (no LLM calls)
+# Static health lint across installed skills (no LLM calls; flags missing/invalid provider evals)
 python3 skill_usage.py eval --lint-only
 
-# Run A/B evals (with-skill vs. baseline) for a skill or all skills with evals.json
+# Scaffold a starter <skill>/evals/evals.json (positive trigger+assertion case + negative trigger control)
+python3 skill_usage.py eval-init my-skill
+python3 skill_usage.py eval-init my-skill --force
+
+# Run A/B and trigger-accuracy evals for a skill or all skills with evals.json
 python3 skill_usage.py eval --skill my-skill --runner claude
 python3 skill_usage.py eval --all --dry-run
+
+# Print a ranked Usefulness Score & Tier report with missing/stale eval nudges
+python3 skill_usage.py usefulness
+python3 skill_usage.py usefulness --days 30 --agent all --missing-only
+python3 skill_usage.py usefulness --json
+python3 skill_usage.py usefulness --csv usefulness.csv
 
 # Or record an external/manual eval score into usage tracking
 python3 skill_usage.py eval-record --skill my-skill --score 0.9 --baseline 0.4 --cases 10
@@ -204,7 +221,7 @@ python3 skill_usage.py eval-record --skill my-skill --score 0.9 --baseline 0.4 -
 
 > **Note on Manual Sync vs. Live Hooks:**
 >
-> - `report` and `dashboard` automatically run `sync` when using the default data directory, so running `python3 skill_usage.py sync` manually before reporting is **not required** (use `--no-sync` to skip auto-sync, or `--sync` to force sync when `--data-dir` is specified).
+> - `report`, `usefulness`, and `dashboard` automatically run `sync` when using the default data directory, so running `python3 skill_usage.py sync` manually before reporting is **not required** (use `--no-sync` to skip auto-sync, or `--sync` to force sync when `--data-dir` is specified).
 > - `followthrough` and `audit` inspect local session logs and skill directories directly on demand and do not read or write the `events-YYYY-MM.jsonl` store.
 > - Running `python3 skill_usage.py sync` directly remains **required and recommended** for:
 >   1. Synchronizing into custom `--data-dir` locations (auto-sync is disabled when `--data-dir` is specified unless `--sync` is passed).
@@ -212,8 +229,8 @@ python3 skill_usage.py eval-record --skill my-skill --score 0.9 --baseline 0.4 -
 >   3. Inspecting synchronization feedback (prints newly synced counts per agent).
 >   4. Backfilling historical events from sessions run before hooks were installed, or capturing events from unhooked agents and events not exposed to live hooks (such as Antigravity prompt submissions).
 
-The dashboard writes a local standalone HTML snapshot (`skill-usage-dashboard.html` in the current directory by default). Open it directly in a browser and use the **Agent** selector (`All agents`, `Copilot`, `Claude`, `Antigravity`, `Pi Agent`, `Hermes Agent`, `Codex`) or **Show** filters (`All skills`, `Observed`, `Not observed`, `Needs attention`, `Evaluated`, `Exclude built-in`, `Unmatched loads`) to inspect specific agents, custom skills, static quality warnings, low follow-through skills, and evaluated skills.
-`--workspace` can be repeated to add project skill roots, `--data-dir` selects the event directory, `--agent` filters by agent (`{all,copilot,claude,antigravity,pi,hermes,codex}` for `report`, `audit`, `eval`, `eval-record`, and `dashboard`; `{all,antigravity,claude,pi,hermes,codex}` for `followthrough`), and `--output` selects the HTML path. Markdown reports (`report`, `followthrough`, `audit`) and the dashboard contain skill names and aggregate metadata only—never skill contents or host filesystem paths.
+The dashboard writes a local standalone HTML snapshot (`skill-usage-dashboard.html` in the current directory by default). Open it directly in a browser and use the **Agent** selector (`All agents`, `Copilot`, `Claude`, `Antigravity`, `Pi Agent`, `Hermes Agent`, `Codex`) or **Show** filters (`All skills`, `Observed`, `Not observed`, `Needs attention`, `Evaluated`, `Missing evals`, `Exclude built-in`, `Unmatched loads`) to inspect specific agents, custom skills, static quality warnings, low follow-through skills, evaluated skills, and skills missing valid evals.
+`--workspace` can be repeated to add project skill roots, `--data-dir` selects the event directory, `--agent` filters by agent (`{all,copilot,claude,antigravity,pi,hermes,codex}` for `report`, `usefulness`, `audit`, `eval`, `eval-record`, and `dashboard`; `{all,antigravity,claude,pi,hermes,codex}` for `followthrough`), and `--output` selects the HTML path. Markdown reports (`report`, `usefulness`, `followthrough`, `audit`) and the dashboard contain skill names and aggregate metadata only—never skill contents or host filesystem paths.
 
 **Interpretation caveats**: Inventory reflects the time a report or dashboard is generated. Load counts, follow-through rates, and static quality findings are review signals rather than ground-truth task outcome evaluations: “not observed” is not proof a skill is unnecessary, low follow-through can occur when `SKILL.md` alone was sufficient for the task, and static checks verify structural hygiene rather than runtime effectiveness.
 

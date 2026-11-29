@@ -9,3 +9,5 @@ __pycache__/
 # local output
 skill-usage-dashboard.html
 .agents/
+
+.scratch/

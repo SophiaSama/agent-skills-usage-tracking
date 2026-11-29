@@ -60,6 +60,7 @@ def _handle_eval(args, home: Path) -> int:
                             "ok": r.ok,
                             "issues": r.issues,
                             "has_provider_evals": r.has_provider_evals,
+                            "eval_issues": getattr(r, "eval_issues", []),
                         }
                         for r in lint_results
                     ],
@@ -69,7 +70,13 @@ def _handle_eval(args, home: Path) -> int:
         else:
             for r in lint_results:
                 status = "OK" if r.ok else f"ISSUES ({'; '.join(r.issues)})"
-                ev_tag = " [has evals]" if r.has_provider_evals else ""
+                eval_issues = getattr(r, "eval_issues", [])
+                if eval_issues:
+                    ev_tag = f" [invalid evals: {'; '.join(eval_issues)}]"
+                elif r.has_provider_evals:
+                    ev_tag = " [has evals]"
+                else:
+                    ev_tag = f" [missing evals: run 'skill_usage.py eval-init {r.skill}']"
                 print(f"- {r.skill}: {status}{ev_tag}")
         return 0 if all(r.ok for r in lint_results) else 1
 
@@ -94,6 +101,11 @@ def _handle_eval(args, home: Path) -> int:
         return 0
 
     judge = evals.build_judge(args.judge_cmd) if args.judge_cmd else None
+
+    def _sync_trigger_workspaces(ws_list: list[Path]) -> None:
+        agents = (args.agent,) if args.agent in sync.SYNC_AGENTS else None
+        sync.sync_events(data_dir=args.data_dir, home=home, workspaces=ws_list, agents=agents)
+
     results = []
     for skill_name in target_skills:
         matching = [c for c in copies if c.name.lower() == skill_name.lower()]
@@ -122,6 +134,8 @@ def _handle_eval(args, home: Path) -> int:
                 dry_run=args.dry_run,
                 agent=args.agent,
                 runner_label=runner_label,
+                data_dir=args.data_dir,
+                sync_fn=_sync_trigger_workspaces,
             )
         except FileNotFoundError as exc:
             print(f"error: {exc}", file=sys.stderr)
@@ -143,7 +157,76 @@ def _handle_eval(args, home: Path) -> int:
                 if r.baseline_rate is not None
                 else ""
             )
-            print(f"{r.skill} ({r.eval_source}): {r.with_skill_passed}/{r.cases_total} passed ({score_pct}{base_part})")
+            trigger_part = (
+                f", trigger {r.trigger_passed}/{r.trigger_total} ({round((r.trigger_rate or 0) * 100)}%)"
+                if getattr(r, "trigger_total", 0) > 0
+                else ""
+            )
+            print(
+                f"{r.skill} ({r.eval_source}): {r.with_skill_passed}/{r.cases_total} passed "
+                f"({score_pct}{base_part}{trigger_part})"
+            )
+    return 0
+
+
+def _handle_eval_init(args, home: Path) -> int:
+    workspaces = args.workspace or [Path.cwd()]
+    copies = inventory.scan(home, workspaces)
+    try:
+        created = evals.init_eval_file(
+            args.skill,
+            copies,
+            output=args.output,
+            force=args.force,
+        )
+    except (FileNotFoundError, FileExistsError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(f"Created eval suite at {created}")
+    return 0
+
+
+def _handle_usefulness(args, home: Path) -> int:
+    workspaces = args.workspace or [Path.cwd()]
+    _maybe_sync(args, home, workspaces)
+    events = store.read_events(args.data_dir)
+    eval_records = store.read_evals(args.data_dir)
+    agent_filter = args.agent if args.agent != "all" else None
+    copies = inventory.scan(home, workspaces, agent=agent_filter)
+    evals_dir = args.evals_dir or store.default_evals_dir()
+    now = datetime.now(timezone.utc)
+
+    follow_by_skill: dict[str, bool] = {}
+    if agent_filter is None or agent_filter in followthrough.FOLLOW_AGENTS:
+        sessions = list(followthrough.collect_sessions(home, agent_filter))
+        if sessions:
+            ft_rows = followthrough.analyze(sessions, copies, now, args.days, agent=agent_filter)
+            follow_by_skill = {
+                r.name.lower(): (followthrough.row_status(r) == "low-followthrough")
+                for r in ft_rows
+            }
+
+    scores = evals.score_skills(
+        events,
+        copies,
+        now,
+        eval_records,
+        evals_dir=evals_dir,
+        agent=agent_filter,
+        follow_by_skill=follow_by_skill or None,
+    )
+    display_scores = (
+        {k: v for k, v in scores.items() if v.eval_status in ("missing", "invalid")}
+        if args.missing_only
+        else scores
+    )
+    if args.json:
+        ordered = sorted(display_scores.items(), key=lambda kv: (-kv[1].score, kv[0].lower()))
+        print(json.dumps([{"skill": name, **score.to_dict()} for name, score in ordered], indent=2))
+    else:
+        print(evals.render_usefulness_report(scores, missing_only=args.missing_only))
+    if args.csv and not _write_csv(args.csv, lambda p: evals.write_usefulness_csv(display_scores, p)):
+        return 1
     return 0
 
 
@@ -185,6 +268,7 @@ def main(argv=None):
     rep.add_argument("--workspace", action="append", default=[], type=Path)
     rep.add_argument("--csv", type=Path)
     rep.add_argument("--data-dir", type=Path)
+    rep.add_argument("--evals-dir", type=Path, help="directory of user-authored <skill>.json eval suites")
     rep.add_argument("--agent", choices=AGENT_CHOICES, default="all", help="filter report to a specific agent")
     rep.add_argument("--sync", action="store_true", help="sync local agent logs before reporting")
     rep.add_argument("--no-sync", action="store_true", help="skip automatic sync of local agent logs")
@@ -192,6 +276,7 @@ def main(argv=None):
     dash = sub.add_parser("dashboard", help="generate a standalone skill usage dashboard")
     dash.add_argument("--workspace", action="append", default=[], type=Path)
     dash.add_argument("--data-dir", type=Path)
+    dash.add_argument("--evals-dir", type=Path, help="directory of user-authored <skill>.json eval suites")
     dash.add_argument("--output", type=Path)
     dash.add_argument("--agent", choices=AGENT_CHOICES, default="all", help="filter inventory/sync to a specific agent")
     dash.add_argument("--sync", action="store_true", help="sync local agent logs before building dashboard")
@@ -244,6 +329,24 @@ def main(argv=None):
     ev_rec.add_argument("--agent", choices=AGENT_CHOICES, default="all")
     ev_rec.add_argument("--data-dir", type=Path)
 
+    ev_init = sub.add_parser("eval-init", help="scaffold a starter evals/evals.json suite for a skill")
+    ev_init.add_argument("skill", help="skill name to initialize evals for")
+    ev_init.add_argument("--workspace", action="append", default=[], type=Path)
+    ev_init.add_argument("--output", type=Path, help="explicit output file path")
+    ev_init.add_argument("--force", action="store_true", help="overwrite existing evals file")
+
+    use = sub.add_parser("usefulness", help="score installed skills by eval rigor, efficacy, and usage")
+    use.add_argument("--days", type=int, default=30)
+    use.add_argument("--agent", choices=AGENT_CHOICES, default="all", help="filter usefulness scores to a specific agent")
+    use.add_argument("--workspace", action="append", default=[], type=Path)
+    use.add_argument("--data-dir", type=Path)
+    use.add_argument("--evals-dir", type=Path, help="directory of user-authored <skill>.json eval suites")
+    use.add_argument("--missing-only", action="store_true", help="show only skills with missing or invalid evals")
+    use.add_argument("--json", action="store_true", help="print JSON output")
+    use.add_argument("--csv", type=Path, help="write usefulness scores to CSV")
+    use.add_argument("--sync", action="store_true", help="sync local agent logs before scoring")
+    use.add_argument("--no-sync", action="store_true", help="skip automatic sync of local agent logs")
+
     args = parser.parse_args(argv)
     home = Path.home()
 
@@ -252,6 +355,12 @@ def main(argv=None):
 
     if args.command == "eval-record":
         return _handle_eval_record(args)
+
+    if args.command == "eval-init":
+        return _handle_eval_init(args, home)
+
+    if args.command == "usefulness":
+        return _handle_usefulness(args, home)
 
     if args.command == "sync":
         workspaces = args.workspace or [Path.cwd()]
@@ -300,9 +409,17 @@ def main(argv=None):
         agent_filter = args.agent if args.agent != "all" else None
         copies = inventory.scan(home, workspaces, agent=agent_filter)
         sessions = list(followthrough.collect_sessions(home, agent_filter))
+        evals_dir = args.evals_dir or store.default_evals_dir()
         now = datetime.now(timezone.utc)
         html = dashboard.render_html(
-            dashboard.build_dashboard_data(events, copies, now, sessions=sessions, evals=eval_records)
+            dashboard.build_dashboard_data(
+                events,
+                copies,
+                now,
+                sessions=sessions,
+                evals=eval_records,
+                evals_dir=evals_dir,
+            )
         )
         try:
             output.write_text(html, encoding="utf-8")
@@ -318,8 +435,25 @@ def main(argv=None):
     eval_records = store.read_evals(args.data_dir)
     agent_filter = args.agent if args.agent != "all" else None
     copies = inventory.scan(home, workspaces, agent=agent_filter)
+    evals_dir = args.evals_dir or store.default_evals_dir()
     now = datetime.now(timezone.utc)
-    summary = report.summarize(events, copies, now, args.days, agent=agent_filter, evals=eval_records)
+    usefulness_scores = evals.score_skills(
+        events,
+        copies,
+        now,
+        eval_records,
+        evals_dir=evals_dir,
+        agent=agent_filter,
+    )
+    summary = report.summarize(
+        events,
+        copies,
+        now,
+        args.days,
+        agent=agent_filter,
+        evals=eval_records,
+        usefulness_scores=usefulness_scores,
+    )
     print(report.render(summary, args.min_days, args.min_sessions))
     if args.csv:
         enough = report.meets_threshold(summary, args.min_days, args.min_sessions)

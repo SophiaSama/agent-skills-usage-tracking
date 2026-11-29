@@ -194,6 +194,76 @@ class ReportTests(unittest.TestCase):
         self.assertNotIn("- My-Skill (personal)", rendered)
         self.assertIn("## Unmatched loads (no inventory entry)\n\nNone.", rendered)
 
+    def test_render_includes_usefulness_section_without_review_candidates_phrase(self):
+        from tracker import evals
+
+        events = [session("s1", 3), load("used", "agent-read", "s1", 2)]
+        scores = {
+            "used": evals.UsefulnessScore(
+                score=2.0,
+                tier="D",
+                rigor=0.0,
+                efficacy=0.0,
+                usage=2.0,
+                eval_status="missing",
+                has_evals=False,
+                stale=False,
+                nudge=evals.NUDGE_MISSING,
+            ),
+            "idle": evals.UsefulnessScore(
+                score=92.0,
+                tier="S",
+                rigor=30.0,
+                efficacy=50.0,
+                usage=12.0,
+                eval_status="evaluated",
+                has_evals=True,
+                stale=False,
+                nudge="",
+            ),
+        }
+        summary = report.summarize(events, COPIES, NOW, 30, usefulness_scores=scores)
+        text = report.render(summary, 30, 20)
+        self.assertIn("## Usefulness & eval readiness", text)
+        self.assertIn("S: 1, A: 0, B: 0, C: 0, D: 1", text)
+        self.assertIn("used (2.0/100, Tier D): add evals/evals.json", text)
+        self.assertNotIn("Review candidates", text)
+
+    def test_csv_appends_usefulness_trailing_columns(self):
+        from tracker import evals
+
+        events = [session("s1", 3), load("used", "agent-read", "s1", 2)]
+        scores = {
+            "used": evals.UsefulnessScore(
+                score=10.0,
+                tier="D",
+                rigor=0.0,
+                efficacy=0.0,
+                usage=10.0,
+                eval_status="stale",
+                has_evals=True,
+                stale=True,
+                nudge=evals.NUDGE_STALE,
+            ),
+        }
+        summary = report.summarize(events, COPIES, NOW, 30, usefulness_scores=scores)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "r.csv"
+            report.write_csv(summary, out, False)
+            with open(out, newline="", encoding="utf-8") as fh:
+                reader = csv.DictReader(fh)
+                self.assertEqual(
+                    reader.fieldnames[-4:],
+                    ["last_eval", "usefulness_score", "usefulness_tier", "eval_nudge"],
+                )
+                rows = {row["skill"]: row for row in reader}
+        self.assertEqual(rows["used"]["usefulness_score"], "10.0")
+        self.assertEqual(rows["used"]["usefulness_tier"], "D")
+        self.assertEqual(rows["used"]["eval_nudge"], evals.NUDGE_STALE)
+        self.assertEqual(rows["idle"]["usefulness_score"], "")
+        self.assertEqual(rows["idle"]["usefulness_tier"], "")
+        self.assertEqual(rows["idle"]["eval_nudge"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

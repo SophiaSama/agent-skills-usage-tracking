@@ -974,7 +974,7 @@ def sync_events(
 
     ws_list = workspaces or []
     names = inventory.known_names(resolved_home, ws_list)
-    existing = store.read_events(base)
+    existing = store.read_events(base, exclude_eval=False)
 
     existing_sessions: set[tuple[str, str]] = set()
     existing_exact: set[tuple[str, str, str, str, str, str]] = set()
