@@ -4,10 +4,13 @@ import csv
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-from tracker import store
+from tracker import inventory, store
 
 SOURCES = ("agent-read", "user-slash", "skill-tool")
 PAIR_SECONDS = 120
+MANUAL_HEAVY_MIN_LOADS = 5
+MANUAL_HEAVY_MAX_AUTO_RATE = 0.20
+AGENT_SKEW_MIN_LOADS = 5
 AGENT_LABELS = {
     "all": "All agents",
     "copilot": "Copilot",
@@ -45,10 +48,32 @@ class Row:
     by_agent: dict = field(default_factory=dict)
     eval_summary: dict | None = None
     usefulness_score: object | None = None
+    copy_drift: str | None = None
+    skewed_agents: list[str] = field(default_factory=list)
 
     @property
     def total(self):
         return sum(self.counts.values())
+
+    @property
+    def auto_loads(self) -> int:
+        return self.counts["agent-read"] + self.counts["skill-tool"]
+
+    @property
+    def auto_rate(self) -> float | None:
+        return round(self.auto_loads / self.total, 4) if self.total else None
+
+    @property
+    def manual_heavy(self) -> bool:
+        return (
+            self.total >= MANUAL_HEAVY_MIN_LOADS
+            and self.auto_rate is not None
+            and self.auto_rate < MANUAL_HEAVY_MAX_AUTO_RATE
+        )
+
+    @property
+    def agent_skew(self) -> bool:
+        return bool(self.skewed_agents)
 
 
 @dataclass
@@ -63,6 +88,7 @@ class Summary:
     agent: str | None = None
     by_agent: dict = field(default_factory=dict)
     has_evals: bool = False
+    active_agents: set[str] = field(default_factory=set)
 
 
 def summarize(
@@ -166,6 +192,11 @@ def _summarize(
 
     latest_evals = store.latest_evals_by_skill(evals or [], agent=agent)
     u_lower = {k.lower(): v for k, v in usefulness_scores.items()} if usefulness_scores else {}
+    active_agents = {
+        event_agent(ev)
+        for _, ev in in_window
+        if ev.get("type") in ("session", "load")
+    }
     has_evals = False
     for row in by_name.values():
         ev = latest_evals.get(row.name.lower())
@@ -178,6 +209,15 @@ def _summarize(
                 u = u_lower.get(row.name.lower())
             if u is not None:
                 row.usefulness_score = u
+        row.copy_drift = inventory.copy_drift_status(row.copies)
+        avail_active = sorted(
+            {ag for c in row.copies for ag in getattr(c, "agents", ("copilot",))} & active_agents
+        )
+        if (
+            len(avail_active) >= 2
+            and max((row.by_agent.get(ag, 0) for ag in avail_active), default=0) >= AGENT_SKEW_MIN_LOADS
+        ):
+            row.skewed_agents = [ag for ag in avail_active if row.by_agent.get(ag, 0) == 0]
 
     rows = sorted(by_name.values(), key=lambda r: (-r.total, r.name))
     window_days = min(days, coverage_days) if days is not None else coverage_days
@@ -192,6 +232,7 @@ def _summarize(
         agent=agent,
         by_agent=by_agent,
         has_evals=has_evals,
+        active_agents=active_agents,
     )
 
 
@@ -245,11 +286,12 @@ def _sources(row):
 def render(summary, min_days, min_sessions):
     enough = meets_threshold(summary, min_days, min_sessions)
     started = summary.first.date().isoformat() if summary.first else "no events recorded yet"
-    title_agent = (
-        AGENT_LABELS.get(summary.agent, summary.agent)
-        if summary.agent and summary.agent not in ("all", "copilot")
-        else "Copilot"
-    )
+    if summary.agent and summary.agent not in ("all", "copilot"):
+        title_agent = AGENT_LABELS.get(summary.agent, summary.agent)
+    elif summary.by_agent and (len(summary.by_agent) > 1 or set(summary.by_agent) != {"copilot"}):
+        title_agent = "All agents"
+    else:
+        title_agent = "Copilot"
     out = [
         f"# {title_agent} skill load report",
         "",
@@ -318,9 +360,24 @@ def render(summary, min_days, min_sessions):
     dupes = [r for r in summary.rows if len(r.copies) > 1]
     out += ["", "## Duplicate names", ""]
     for r in dupes:
-        out.append(f"- {r.name} ({len(r.copies)} copies: {_sources(r)})")
+        drift_suffix = f" — {r.copy_drift}" if r.copy_drift else ""
+        out.append(f"- {r.name} ({len(r.copies)} copies: {_sources(r)}){drift_suffix}")
     if not dupes:
         out.append("None.")
+
+    manual_heavy_rows = [r for r in summary.rows if r.manual_heavy]
+    skew_rows = [r for r in summary.rows if r.agent_skew]
+    diverged_rows = [r for r in summary.rows if r.copy_drift == "diverged"]
+    if manual_heavy_rows or skew_rows or diverged_rows:
+        out += ["", "## Trigger & parity signals", ""]
+        for r in manual_heavy_rows:
+            out.append(
+                f"- {r.name}: manual-heavy ({round((r.auto_rate or 0.0) * 100)}% auto, {r.auto_loads}/{r.total} loads)"
+            )
+        for r in skew_rows:
+            out.append(f"- {r.name}: agent-skew (0 loads on {', '.join(r.skewed_agents)})")
+        for r in diverged_rows:
+            out.append(f"- {r.name}: diverged copies ({len(r.copies)} copies: {_sources(r)})")
 
     unmatched = [r for r in summary.rows if r.total and not r.copies]
     out += ["", "## Unmatched loads (no inventory entry)", ""]
@@ -367,6 +424,10 @@ def write_csv(summary, path, enough):
                 "sessions",
                 "last_load",
                 "status",
+                "auto_rate",
+                "manual_heavy",
+                "copy_drift",
+                "agent_skew",
                 "eval_score",
                 "baseline_score",
                 "benefit_delta",
@@ -398,6 +459,10 @@ def write_csv(summary, path, enough):
                     len(r.sessions),
                     r.last.isoformat() if r.last else "",
                     status,
+                    r.auto_rate if r.auto_rate is not None else "",
+                    "true" if r.manual_heavy else "false",
+                    r.copy_drift or "",
+                    ";".join(r.skewed_agents),
                     ev.get("with_skill_rate") if ev.get("with_skill_rate") is not None else "",
                     ev.get("baseline_rate") if ev.get("baseline_rate") is not None else "",
                     ev.get("benefit_delta") if ev.get("benefit_delta") is not None else "",

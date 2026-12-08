@@ -4,7 +4,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from tracker import dashboard, evals, followthrough, inventory, quality, report, store, sync
+from tracker import cleanup, dashboard, evals, followthrough, inventory, quality, report, store, sync
 
 AGENT_CHOICES = ("all",) + inventory.ALL_AGENTS
 SYNC_AGENT_CHOICES = ("all",) + sync.SYNC_AGENTS
@@ -257,6 +257,231 @@ def _handle_eval_record(args) -> int:
     return 0
 
 
+def _prompt_copy_selection(skill_name: str, skill_copies: list[inventory.SkillCopy]) -> list[inventory.SkillCopy]:
+    print(f"\nMultiple removable copies found for '{skill_name}':")
+    for idx, copy in enumerate(skill_copies, start=1):
+        skill_dir = cleanup.skill_copy_dir(copy)
+        link_note = " [symlink]" if skill_dir.is_symlink() else ""
+        print(f"  {idx}. [{copy.source}] {skill_dir}{link_note}")
+    try:
+        answer = input(f"Select copies for '{skill_name}' (e.g. 1, 1,2, all, or Enter to skip): ").strip()
+    except EOFError:
+        return []
+    if not answer:
+        return []
+    if answer.lower() == "all":
+        return list(skill_copies)
+    selected: list[inventory.SkillCopy] = []
+    seen_idx: set[int] = set()
+    for part in answer.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        try:
+            idx = int(tok)
+        except ValueError:
+            print(f"Skipping invalid selection '{tok}' for '{skill_name}'.", file=sys.stderr)
+            continue
+        if 1 <= idx <= len(skill_copies) and idx not in seen_idx:
+            seen_idx.add(idx)
+            selected.append(skill_copies[idx - 1])
+    return selected
+
+
+def _handle_remove(args, home: Path) -> int:
+    if not args.skills and not args.candidates:
+        print("error: specify one or more skill names or pass --candidates", file=sys.stderr)
+        return 2
+
+    workspaces = args.workspace or [Path.cwd()]
+    agent_filter = args.agent if args.agent != "all" else None
+    copies = inventory.scan(home, workspaces, agent=agent_filter)
+    archive_dir = args.archive_dir or store.default_archive_dir(args.data_dir)
+    mode = "delete" if args.delete else "archive"
+
+    reasons_by_skill: dict[str, list[str]] = {}
+    target_names = list(args.skills)
+    if args.candidates:
+        _maybe_sync(args, home, workspaces)
+        events = store.read_events(args.data_dir)
+        eval_records = store.read_evals(args.data_dir)
+        evals_dir = args.evals_dir or store.default_evals_dir()
+        now = datetime.now(timezone.utc)
+        follow_by_skill: dict[str, bool] = {}
+        if agent_filter is None or agent_filter in followthrough.FOLLOW_AGENTS:
+            sessions = list(followthrough.collect_sessions(home, agent_filter))
+            if sessions:
+                ft_rows = followthrough.analyze(sessions, copies, now, args.days, agent=agent_filter)
+                follow_by_skill = {
+                    r.name.lower(): (followthrough.row_status(r) == "low-followthrough")
+                    for r in ft_rows
+                }
+        usefulness_scores = evals.score_skills(
+            events,
+            copies,
+            now,
+            eval_records,
+            evals_dir=evals_dir,
+            agent=agent_filter,
+            follow_by_skill=follow_by_skill or None,
+        )
+        summary = report.summarize(
+            events,
+            copies,
+            now,
+            args.days,
+            agent=agent_filter,
+            evals=eval_records,
+            usefulness_scores=usefulness_scores,
+        )
+        enough = report.meets_threshold(summary, args.min_days, args.min_sessions)
+        for row in summary.rows:
+            low_ft = follow_by_skill.get(row.name.lower(), False)
+            reasons = cleanup.cleanup_reasons(row, enough, low_followthrough=low_ft)
+            if reasons and any(
+                cleanup.is_removable_copy(c) and (args.source is None or c.source == args.source)
+                for c in row.copies
+            ):
+                reasons_by_skill[row.name.lower()] = reasons
+                if row.name.lower() not in {n.lower() for n in target_names}:
+                    target_names.append(row.name)
+
+    if not target_names:
+        print("No cleanup candidates found.")
+        return 0
+
+    eligible_by_skill, blocked_by_skill, missing_skills = cleanup.resolve_skill_copies(
+        target_names, copies, source_filter=args.source
+    )
+
+    for name in missing_skills:
+        print(f"Not found in removable inventory: {name}", file=sys.stderr)
+    for canonical, blocked in blocked_by_skill.items():
+        sources = ", ".join(sorted({c.source for c in blocked}))
+        if canonical not in eligible_by_skill:
+            print(
+                f"Cannot remove '{canonical}' from protected source ({sources}); "
+                "uninstall via its owning agent or plugin.",
+                file=sys.stderr,
+            )
+        else:
+            print(f"Note: skipping protected copy of '{canonical}' ({sources}).", file=sys.stderr)
+
+    if not eligible_by_skill:
+        return 1 if args.skills else 0
+
+    planned: list[cleanup.RemovalAction] = []
+    ambiguous_in_dry_run = False
+    for skill_name, skill_copies in eligible_by_skill.items():
+        chosen = skill_copies
+        if len(skill_copies) > 1 and not args.all_copies:
+            if args.dry_run:
+                ambiguous_in_dry_run = True
+            elif args.yes:
+                print(
+                    f"error: '{skill_name}' has {len(skill_copies)} removable copies; "
+                    "pass --source personal|project or --all-copies.",
+                    file=sys.stderr,
+                )
+                return 2
+            else:
+                chosen = _prompt_copy_selection(skill_name, skill_copies)
+        reasons = tuple(reasons_by_skill.get(skill_name.lower(), ()))
+        for copy in chosen:
+            skill_dir = cleanup.skill_copy_dir(copy)
+            is_link = skill_dir.is_symlink()
+            target = None
+            if is_link:
+                try:
+                    target = str(skill_dir.readlink())
+                except OSError:
+                    target = None
+            planned.append(
+                cleanup.RemovalAction(
+                    skill=skill_name,
+                    copy=copy,
+                    mode=mode,
+                    reasons=reasons,
+                    is_symlink=is_link,
+                    symlink_target=target,
+                )
+            )
+
+    if not planned:
+        print("No skill copies selected.")
+        return 0
+
+    tag = "DELETE" if mode == "delete" else "ARCHIVE"
+    for act in planned:
+        skill_dir = cleanup.skill_copy_dir(act.copy)
+        notes: list[str] = []
+        if act.reasons:
+            notes.append("reasons: " + ", ".join(act.reasons))
+        if act.copy.source == "project":
+            notes.append("project copy: check git status")
+        if act.is_symlink:
+            notes.append(f"symlink -> {act.symlink_target or '?'} (target preserved)")
+        note_str = f" ({'; '.join(notes)})" if notes else ""
+        print(f"[{tag}] {act.skill} [{act.copy.source}] {skill_dir}{note_str}")
+
+    if args.dry_run:
+        if ambiguous_in_dry_run:
+            print("Dry run: multiple copies shown for at least one skill; pass --source or --all-copies for non-interactive runs.")
+        else:
+            print(f"Dry run: {len(planned)} skill copy(s) would be {'permanently deleted' if mode == 'delete' else 'archived'}.")
+        return 0
+
+    if not args.yes:
+        verb = "Permanently delete" if mode == "delete" else "Archive"
+        try:
+            confirm = input(f"{verb} {len(planned)} skill copy(s)? [y/N]: ").strip().lower()
+        except EOFError:
+            confirm = ""
+        if confirm not in ("y", "yes"):
+            print("Aborted.")
+            return 0
+
+    had_error = False
+    for act in planned:
+        try:
+            if mode == "delete":
+                info = cleanup.delete_copy(act.copy)
+                print(f"Deleted {info['skill']} ({info['path']})")
+            else:
+                reason_str = ", ".join(act.reasons) if act.reasons else "manual"
+                entry = cleanup.archive_copy(act.copy, archive_dir=archive_dir, reason=reason_str)
+                print(
+                    f"Archived {entry.skill} -> {entry.archive_id} "
+                    f"(restore with: python3 skill_usage.py restore {entry.archive_id})"
+                )
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            print(f"error: could not {mode} {act.skill}: {exc}", file=sys.stderr)
+            had_error = True
+    return 1 if had_error else 0
+
+
+def _handle_restore(args) -> int:
+    archive_dir = args.archive_dir or store.default_archive_dir(args.data_dir)
+    if args.list or not args.target:
+        entries = cleanup.list_archives(archive_dir)
+        if not entries:
+            print("No archived skill copies.")
+            return 0
+        for e in entries:
+            link_note = f" [symlink -> {e.symlink_target}]" if e.is_symlink else ""
+            reason_note = f" ({e.reason})" if e.reason else ""
+            print(f"- {e.archive_id}: {e.skill} [{e.source}] <- {e.original_path}{link_note}{reason_note} @ {e.archived_at}")
+        return 0
+
+    try:
+        restored = cleanup.restore_archive(args.target, archive_dir=archive_dir, force=args.force)
+    except (FileNotFoundError, FileExistsError, cleanup.AmbiguousArchiveError, ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(f"Restored {restored.skill} to {restored.original_path}")
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="skill_usage")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -350,8 +575,40 @@ def main(argv=None):
     use.add_argument("--sync", action="store_true", help="sync local agent logs before scoring")
     use.add_argument("--no-sync", action="store_true", help="skip automatic sync of local agent logs")
 
+    rem = sub.add_parser("remove", help="archive (or permanently delete) personal/project skill copies")
+    rem.add_argument("skills", nargs="*", help="skill names to remove")
+    rem.add_argument("--candidates", action="store_true", help="select cleanup candidates (review-candidate, low-benefit, low-followthrough)")
+    rem.add_argument("--days", type=int, default=30)
+    rem.add_argument("--min-days", type=int, default=30)
+    rem.add_argument("--min-sessions", type=int, default=20)
+    rem.add_argument("--source", choices=("personal", "project"), help="restrict removal to a specific source")
+    rem.add_argument("--all-copies", action="store_true", help="remove all eligible copies when a skill has duplicates")
+    rem.add_argument("--dry-run", action="store_true", help="preview planned actions without modifying disk")
+    rem.add_argument("--delete", action="store_true", help="permanently delete instead of archiving")
+    rem.add_argument("-y", "--yes", action="store_true", help="skip interactive confirmation prompt")
+    rem.add_argument("--workspace", action="append", default=[], type=Path)
+    rem.add_argument("--data-dir", type=Path)
+    rem.add_argument("--evals-dir", type=Path)
+    rem.add_argument("--archive-dir", type=Path)
+    rem.add_argument("--agent", choices=AGENT_CHOICES, default="all")
+    rem.add_argument("--sync", action="store_true", help="sync local agent logs before evaluating candidates")
+    rem.add_argument("--no-sync", action="store_true", help="skip automatic sync of local agent logs")
+
+    res = sub.add_parser("restore", help="list or restore archived skill copies")
+    res.add_argument("target", nargs="?", help="archive ID or skill name to restore")
+    res.add_argument("--list", action="store_true", help="list archived skill copies")
+    res.add_argument("--force", action="store_true", help="overwrite destination if it already exists")
+    res.add_argument("--data-dir", type=Path)
+    res.add_argument("--archive-dir", type=Path)
+
     args = parser.parse_args(argv)
     home = Path.home()
+
+    if args.command == "remove":
+        return _handle_remove(args, home)
+
+    if args.command == "restore":
+        return _handle_restore(args)
 
     if args.command == "eval":
         return _handle_eval(args, home)

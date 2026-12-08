@@ -65,6 +65,41 @@ class InventoryTests(unittest.TestCase):
             self.assertEqual(copies[0].source, "builtin:antigravity")
             self.assertIn("antigravity", copies[0].agents)
 
+    def test_copy_content_digest_and_drift_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            a = root / "a" / "foo"
+            b = root / "b" / "foo"
+            (a / "scripts").mkdir(parents=True)
+            (b / "scripts").mkdir(parents=True)
+            (a / "SKILL.md").write_text("---\nname: foo\n---\nHello\n", encoding="utf-8")
+            (b / "SKILL.md").write_text("---\nname: foo\n---\r\nHello\r\n", encoding="utf-8")
+            (a / "scripts" / "run.py").write_text("print(1)\n", encoding="utf-8")
+            (b / "scripts" / "run.py").write_text("print(1)\r\n", encoding="utf-8")
+            # Metadata files are ignored in content digest
+            (a / "README.md").write_text("Copy A readme", encoding="utf-8")
+            (b / "LICENSE").write_text("MIT", encoding="utf-8")
+
+            copy_a = inventory.SkillCopy("foo", str(a / "SKILL.md"), "personal")
+            copy_b = inventory.SkillCopy("foo", str(b / "SKILL.md"), "project")
+            self.assertIsNotNone(inventory.copy_content_digest(copy_a))
+            self.assertEqual(inventory.copy_drift_status([copy_a, copy_b]), "identical")
+            self.assertIsNone(inventory.copy_drift_status([copy_a]))
+
+            # Editing support script triggers diverged status
+            (b / "scripts" / "run.py").write_text("print(2)\n", encoding="utf-8")
+            self.assertEqual(inventory.copy_drift_status([copy_a, copy_b]), "diverged")
+
+            # Editing SKILL.md also triggers diverged status
+            (b / "scripts" / "run.py").write_text("print(1)\n", encoding="utf-8")
+            (b / "SKILL.md").write_text("---\nname: foo\n---\nChanged\n", encoding="utf-8")
+            self.assertEqual(inventory.copy_drift_status([copy_a, copy_b]), "diverged")
+
+            # Missing synthetic paths return None gracefully
+            missing = inventory.SkillCopy("foo", str(root / "missing" / "SKILL.md"), "personal")
+            self.assertIsNone(inventory.copy_content_digest(missing))
+            self.assertIsNone(inventory.copy_drift_status([copy_a, missing]))
+
 
 if __name__ == "__main__":
     unittest.main()

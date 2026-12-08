@@ -164,8 +164,12 @@ flowchart TD
    - **Static Health Lint**: Quick `eval --lint-only` checks `SKILL.md` frontmatter (`name`, `description`) and relative links, and flags missing or invalid provider evals with an actionable `eval-init` nudge.
 8. **Deduplication, Reporting & Dashboard (`tracker/report.py`, `tracker/dashboard.py`)**:
    - **Slash-Read Pairing**: A `/skill` invocation followed by an `agent-read` of the same skill within 120 seconds in the same session is merged into a single counted load in reports.
-   - **Evaluation Thresholds & Usefulness**: A skill with zero observed loads is labeled `insufficient data` until tracking covers at least 30 days and 20 sessions before being flagged as a `review candidate`. When eval scores are recorded, load counts and baseline lift (`benefit_delta`) are combined into `high-value`, `under-triggered`, `low-benefit`, `neutral`, or `review-candidate`. `report` also appends a **Usefulness & eval readiness** section in Markdown and trailing `usefulness_score`, `usefulness_tier`, and `eval_nudge` columns in CSV.
-   - **Unified Dashboard & Report Tab**: The standalone HTML snapshot combines load counts with per-skill follow-through rates, static quality status/issue codes, A/B eval scores & benefit deltas, composite usefulness scores & tier counts, missing/stale eval nudges, and **Needs attention** / **Evaluated** / **Missing evals** filters alongside agent, time-range, and observation filters, plus a dedicated **Report** tab displaying the full structured load report (coverage thresholds, review candidates / not-observed skills, duplicate names, and copyable/downloadable Markdown) synced with the selected agent and time range.
+   - **Phase 1 Zero-Cost Signals**: Tracks **copy drift** (`identical` vs `diverged` SHA-256 content across duplicate skill copies), **auto-trigger rate** (`(agent-read + skill-tool) / total`, flagging `manual-heavy` when `< 20%` across `>= 5` loads), and **cross-agent parity** (`agent-skew` when an inventoried copy has `>= 5` loads on one active agent and `0` on another).
+   - **Evaluation Thresholds & Usefulness**: A skill with zero observed loads is labeled `insufficient data` until tracking covers at least 30 days and 20 sessions before being flagged as a `review candidate`. When eval scores are recorded, load counts and baseline lift (`benefit_delta`) are combined into `high-value`, `under-triggered`, `low-benefit`, `neutral`, or `review-candidate`. `report` also appends **Trigger & parity signals** (when triggered) and **Usefulness & eval readiness** sections in Markdown and trailing columns (`auto_rate`, `manual_heavy`, `copy_drift`, `agent_skew`, and usefulness columns) in CSV.
+   - **Unified Dashboard & Cleanup Helper**: The standalone HTML snapshot combines load counts with Phase 1 signals, follow-through rates, static quality status/issue codes, A/B eval scores & benefit deltas, composite usefulness scores & tier counts, missing/stale eval nudges, and **Needs attention** / **Cleanup candidates** / **Evaluated** / **Missing evals** filters alongside a zero-server **Select for cleanup** bar that builds a copyable `python3 skill_usage.py remove ...` command and a dedicated **Report** tab.
+9. **Reversible Skill Cleanup & Restore (`tracker/cleanup.py`)**:
+   - **Safe Archive by Default**: `remove` moves `personal` and `project` skill copies into `~/.copilot/skill-usage/archive/<archive_id>/` with a `manifest.json` (`--delete` opts into permanent deletion) while keeping `builtin:*` and `plugin:*` copies protected. Symlinks are archived/unlinked as link records without touching their targets.
+   - **Cleanup Candidates**: `--candidates` targets removable skills with positive evidence of disuse or low efficacy (`review-candidate`, fresh `low-benefit` eval, or `low-followthrough`), never merely missing evals (`Tier D`). Historical `events-*.jsonl` and `evals-*.jsonl` logs remain untouched.
 
 ## Use
 
@@ -217,6 +221,16 @@ python3 skill_usage.py usefulness --csv usefulness.csv
 
 # Or record an external/manual eval score into usage tracking
 python3 skill_usage.py eval-record --skill my-skill --score 0.9 --baseline 0.4 --cases 10
+
+# Preview or archive unwanted personal/project skills (reversible; use --delete for permanent removal)
+python3 skill_usage.py remove --candidates --dry-run
+python3 skill_usage.py remove my-old-skill --source personal
+python3 skill_usage.py remove --candidates --yes
+
+# List or restore archived skill copies
+python3 skill_usage.py restore --list
+python3 skill_usage.py restore my-old-skill
+python3 skill_usage.py restore <archive_id> --force
 ```
 
 > **Note on Manual Sync vs. Live Hooks:**
@@ -229,7 +243,7 @@ python3 skill_usage.py eval-record --skill my-skill --score 0.9 --baseline 0.4 -
 >   3. Inspecting synchronization feedback (prints newly synced counts per agent).
 >   4. Backfilling historical events from sessions run before hooks were installed, or capturing events from unhooked agents and events not exposed to live hooks (such as Antigravity prompt submissions).
 
-The dashboard writes a local standalone HTML snapshot (`skill-usage-dashboard.html` in the current directory by default) with both **Dashboard** and **Report** tabs. Open it directly in a browser and use the **View** tabs (`Dashboard`, `Report`), **Agent** selector (`All agents`, `Copilot`, `Claude`, `Antigravity`, `Pi Agent`, `Hermes Agent`, `Codex`), or **Show** filters (`All skills`, `Observed`, `Not observed`, `Needs attention`, `Evaluated`, `Missing evals`, `Exclude built-in`, `Unmatched loads`) to inspect specific agents, custom skills, static quality warnings, low follow-through skills, evaluated skills, skills missing valid evals, or the full Markdown report.
+The dashboard writes a local standalone HTML snapshot (`skill-usage-dashboard.html` in the current directory by default) with both **Dashboard** and **Report** tabs. Open it directly in a browser and use the **View** tabs (`Dashboard`, `Report`), **Agent** selector (`All agents`, `Copilot`, `Claude`, `Antigravity`, `Pi Agent`, `Hermes Agent`, `Codex`), or **Show** filters (`All skills`, `Observed`, `Not observed`, `Needs attention`, `Cleanup candidates`, `Evaluated`, `Missing evals`, `Exclude built-in`, `Unmatched loads`) to inspect specific agents, custom skills, static quality warnings, low follow-through skills, evaluated skills, skills missing valid evals, cleanup candidates, or the full Markdown report. Use the row checkboxes to build a path-free `python3 skill_usage.py remove ...` command.
 `--workspace` can be repeated to add project skill roots, `--data-dir` selects the event directory, `--agent` filters by agent (`{all,copilot,claude,antigravity,pi,hermes,codex}` for `report`, `usefulness`, `audit`, `eval`, `eval-record`, and `dashboard`; `{all,antigravity,claude,pi,hermes,codex}` for `followthrough`), and `--output` selects the HTML path. Markdown reports (`report`, `usefulness`, `followthrough`, `audit`) and the dashboard contain skill names and aggregate metadata only—never skill contents or host filesystem paths.
 
 **Interpretation caveats**: Inventory reflects the time a report or dashboard is generated. Load counts, follow-through rates, and static quality findings are review signals rather than ground-truth task outcome evaluations: “not observed” is not proof a skill is unnecessary, low follow-through can occur when `SKILL.md` alone was sufficient for the task, and static checks verify structural hygiene rather than runtime effectiveness.

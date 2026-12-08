@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -268,3 +269,80 @@ def scan(home: Path, workspaces: list[Path], agent: str | None = None) -> list[S
 
 def known_names(home: Path, workspaces: list[Path], agent: str | None = None) -> set[str]:
     return {copy.name for copy in scan(home, workspaces, agent=agent)}
+
+
+_DIGEST_METADATA_DIRS = {"agents"}
+_DIGEST_METADATA_PREFIXES = ("license", "readme", "changelog")
+_DIGEST_METADATA_FILES = {
+    "package.json",
+    "package-lock.json",
+    "pyproject.toml",
+    "plugin.json",
+    "manifest.json",
+    "__init__.py",
+}
+_DIGEST_MAX_FILES = 200
+
+
+def _is_digest_metadata(rel_parts: tuple[str, ...], filename: str) -> bool:
+    if any(part.lower() in _DIGEST_METADATA_DIRS or part.startswith(".") for part in rel_parts[:-1]):
+        return True
+    lower = filename.lower()
+    if lower in _DIGEST_METADATA_FILES or lower.startswith("."):
+        return True
+    return any(lower.startswith(prefix) for prefix in _DIGEST_METADATA_PREFIXES)
+
+
+def copy_content_digest(copy_or_path: SkillCopy | str | Path) -> str | None:
+    """Compute a deterministic SHA-256 digest across SKILL.md and support files."""
+    raw_path = copy_or_path.path if isinstance(copy_or_path, SkillCopy) else copy_or_path
+    skill_md = Path(raw_path)
+    if not _is_file(skill_md):
+        return None
+    skill_dir = skill_md.parent
+    try:
+        entries: list[tuple[str, Path]] = []
+        skill_bytes = skill_md.read_bytes().replace(b"\r\n", b"\n")
+        for dirpath, dirnames, filenames in os.walk(skill_dir):
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if d not in SKIP_DIRS and not d.startswith(".") and d.lower() not in _DIGEST_METADATA_DIRS
+            )
+            rel_dir = Path(dirpath).relative_to(skill_dir)
+            for fname in sorted(filenames):
+                if rel_dir == Path(".") and fname.lower() == "skill.md":
+                    continue
+                rel_path = rel_dir / fname
+                if _is_digest_metadata(rel_path.parts, fname):
+                    continue
+                entries.append((rel_path.as_posix(), Path(dirpath) / fname))
+                if len(entries) >= _DIGEST_MAX_FILES:
+                    break
+            if len(entries) >= _DIGEST_MAX_FILES:
+                break
+        entries.sort(key=lambda item: item[0])
+        h = hashlib.sha256()
+        h.update(b"SKILL.md\0")
+        h.update(skill_bytes)
+        h.update(b"\0")
+        for rel_posix, file_path in entries:
+            h.update(rel_posix.encode("utf-8"))
+            h.update(b"\0")
+            data = file_path.read_bytes()
+            if file_path.suffix.lower() in {".md", ".txt", ".py", ".sh", ".json", ".yaml", ".yml", ".toml", ".ts", ".js"}:
+                data = data.replace(b"\r\n", b"\n")
+            h.update(data)
+            h.update(b"\0")
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def copy_drift_status(copies: list[SkillCopy]) -> str | None:
+    """Return 'identical', 'diverged', or None when fewer than 2 readable copies exist."""
+    if len(copies) <= 1:
+        return None
+    digests = [d for d in (copy_content_digest(c) for c in copies) if d is not None]
+    if len(digests) < 2:
+        return None
+    return "identical" if len(set(digests)) == 1 else "diverged"

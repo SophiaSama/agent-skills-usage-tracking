@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from tracker import evals as evals_mod, followthrough, inventory, quality, report
+from tracker import cleanup, evals as evals_mod, followthrough, inventory, quality, report
 
 DASHBOARD_AGENTS = ("all",) + inventory.ALL_AGENTS
 _SKILL_MD_RE = re.compile(r"skill\.md", re.IGNORECASE)
@@ -154,7 +154,15 @@ def _range_data(
             q_info = _quality_entry(row.name, q_map)
             ft_info = _follow_entry(row.name, ft_lookup, min_follow_sessions, low_follow_rate)
             u_payload = _format_usefulness_payload(row)
-            needs_attention = (q_info["warningCount"] > 0) or ft_info["low"]
+            removable = any(cleanup.is_removable_copy(c) for c in row.copies)
+            c_reasons = cleanup.cleanup_reasons(row, enough, low_followthrough=ft_info["low"])
+            needs_attention = (
+                (q_info["warningCount"] > 0)
+                or ft_info["low"]
+                or row.manual_heavy
+                or row.agent_skew
+                or (row.copy_drift == "diverged")
+            )
             skills.append(
                 {
                     "name": row.name,
@@ -167,6 +175,14 @@ def _range_data(
                     "sessions": len(row.sessions),
                     "last": row.last.isoformat() if row.last else None,
                     "observed": row.total > 0,
+                    "autoRate": row.auto_rate,
+                    "manualHeavy": row.manual_heavy,
+                    "copyDrift": row.copy_drift,
+                    "skewedAgents": list(row.skewed_agents),
+                    "agentSkew": row.agent_skew,
+                    "removable": removable,
+                    "cleanupReasons": c_reasons,
+                    "cleanupCandidate": bool(c_reasons) and removable,
                     "eval": ev_payload,
                     "usefulness": report.usefulness_label(row, enough),
                     "usefulnessScore": u_payload,
@@ -203,15 +219,17 @@ def _range_data(
             missing_evals += 1
         if u_score.get("stale"):
             stale_evals += 1
-    duplicates = [
-        {
-            "name": row.name,
-            "copyCount": len(row.copies),
-            "sources": sorted({copy.source for copy in row.copies}),
-        }
-        for row in summary.rows
-        if len(row.copies) > 1
-    ]
+    duplicates = []
+    for row in summary.rows:
+        if len(row.copies) > 1:
+            dup_item = {
+                "name": row.name,
+                "copyCount": len(row.copies),
+                "sources": sorted({copy.source for copy in row.copies}),
+            }
+            if row.copy_drift is not None:
+                dup_item["copyDrift"] = row.copy_drift
+            duplicates.append(dup_item)
     return {
         "summary": {
             "installedSkills": len(skills),
@@ -244,6 +262,12 @@ def _range_data(
             "scoredFollowSkills": sum(1 for skill in skills if skill["followthrough"]["sessionsScored"] > 0),
             "lowFollowSkills": sum(1 for skill in skills if skill["followthrough"]["low"]),
             "needsAttentionSkills": sum(1 for skill in skills if skill["needsAttention"]),
+        },
+        "signalSummary": {
+            "manualHeavySkills": sum(1 for skill in skills if skill["manualHeavy"]),
+            "agentSkewSkills": sum(1 for skill in skills if skill["agentSkew"]),
+            "divergedDuplicateSkills": sum(1 for skill in skills if skill["copyDrift"] == "diverged"),
+            "cleanupCandidateSkills": sum(1 for skill in skills if skill["cleanupCandidate"]),
         },
         "report": {
             "markdown": _sanitize_detail(report.render(summary, min_days, min_sessions)),
@@ -378,7 +402,7 @@ _HTML_PREFIX = '''<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Copilot Skill Usage Dashboard</title>
+<title>Agent Skill Usage Dashboard</title>
 <style>
 :root{color-scheme:light;--ink:#1c2434;--muted:#647087;--line:#dce2eb;--paper:#fff;--wash:#f4f6fa;--blue:#3268c8;--green:#3c9275;--gold:#d7952b;--amber-bg:#fef3dc;--amber-ink:#93560e;--info-bg:#eaf0fc;--info-ink:#174b9f;--shadow:0 14px 40px #24354d12}
 *{box-sizing:border-box}body{margin:0;background:var(--wash);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
@@ -394,14 +418,14 @@ button{font:inherit;color:var(--ink);background:var(--paper);border:1px solid va
 .panel{padding:22px;margin:16px 0}.panel h2{font-size:19px;margin:0 0 4px;letter-spacing:-.02em}.panel-intro{margin:0 0 16px;color:var(--muted);font-size:13px}
 .legend{display:flex;flex-wrap:wrap;gap:14px;margin:13px 0 17px;color:var(--muted);font-size:12px}.legend span{display:inline-flex;align-items:center;gap:6px}.swatch{width:10px;height:10px;border-radius:3px;display:inline-block}.agent-read{background:var(--blue)}.user-slash{background:var(--green)}.skill-tool{background:var(--gold)}
 .chart{display:grid;gap:11px}.chart-row{display:grid;grid-template-columns:minmax(120px,220px) 1fr 74px;gap:12px;align-items:center}.chart-name{overflow-wrap:anywhere;font-size:13px;font-weight:650}.bar-track{height:15px;background:#edf0f5;border-radius:99px;display:flex;overflow:hidden}.bar-segment{height:100%;min-width:0}.bar-total{text-align:right;color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums}.zero-label{color:var(--muted);font-size:12px}
-.table-scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;min-width:1260px;font-size:13px}th,td{text-align:left;padding:11px 10px;border-bottom:1px solid var(--line);vertical-align:top}th{font-size:11px;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);white-space:nowrap}td.num{font-variant-numeric:tabular-nums;text-align:right}.status{display:inline-block;padding:2px 8px;border-radius:999px;background:#edf1f7;font-size:11px;font-weight:700;white-space:nowrap}.status.observed,.status.loaded,.status.clean,.status.high-value{background:#e6f4ef;color:#246b55}.status.warning{background:var(--amber-bg);color:var(--amber-ink)}.status.info,.status.under-triggered{background:var(--info-bg);color:var(--info-ink)}.status.low-benefit{background:#fdecea;color:#9b2c2c}.tier{display:inline-block;padding:2px 7px;border-radius:999px;font-size:11px;font-weight:700;margin-left:5px;white-space:nowrap}.tier-S{background:#e6f4ef;color:#1b5e46}.tier-A{background:var(--info-bg);color:var(--info-ink)}.tier-B{background:#edf1f7;color:#334155}.tier-C{background:var(--amber-bg);color:var(--amber-ink)}.tier-D{background:#fdecea;color:#9b2c2c}.eval-nudge{margin-top:4px;font-size:11px;text-align:left}.issue-codes{margin-top:4px;font-size:11px;color:var(--muted);overflow-wrap:anywhere}.source-tags{color:var(--muted);overflow-wrap:anywhere}.empty{padding:12px 14px;background:#f2f5fa;border-radius:9px;color:var(--muted);font-size:13px}.note{color:var(--muted);font-size:13px}.unmatched-table{min-width:580px}.footer{color:var(--muted);font-size:12px;margin-top:22px}
+.table-scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;min-width:1360px;font-size:13px}th,td{text-align:left;padding:11px 10px;border-bottom:1px solid var(--line);vertical-align:top}th{font-size:11px;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);white-space:nowrap}td.num{font-variant-numeric:tabular-nums;text-align:right}.status{display:inline-block;padding:2px 8px;border-radius:999px;background:#edf1f7;font-size:11px;font-weight:700;white-space:nowrap}.status.observed,.status.loaded,.status.clean,.status.high-value{background:#e6f4ef;color:#246b55}.status.warning{background:var(--amber-bg);color:var(--amber-ink)}.status.info,.status.under-triggered{background:var(--info-bg);color:var(--info-ink)}.status.low-benefit{background:#fdecea;color:#9b2c2c}.tier{display:inline-block;padding:2px 7px;border-radius:999px;font-size:11px;font-weight:700;margin-left:5px;white-space:nowrap}.tier-S{background:#e6f4ef;color:#1b5e46}.tier-A{background:var(--info-bg);color:var(--info-ink)}.tier-B{background:#edf1f7;color:#334155}.tier-C{background:var(--amber-bg);color:var(--amber-ink)}.tier-D{background:#fdecea;color:#9b2c2c}.eval-nudge{margin-top:4px;font-size:11px;text-align:left}.issue-codes{margin-top:4px;font-size:11px;color:var(--muted);overflow-wrap:anywhere}.source-tags{color:var(--muted);overflow-wrap:anywhere}.empty{padding:12px 14px;background:#f2f5fa;border-radius:9px;color:var(--muted);font-size:13px}.note{color:var(--muted);font-size:13px}.unmatched-table{min-width:580px}.footer{color:var(--muted);font-size:12px;margin-top:22px}.cleanup-bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:12px 14px;margin:0 0 14px;border:1px solid var(--line);border-radius:11px;background:var(--wash)}.cleanup-cmd{flex:1 1 260px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow-x:auto;white-space:nowrap}.signal-badges{display:flex;flex-wrap:wrap;gap:4px;align-items:center}.cleanup-check{width:16px;height:16px;cursor:pointer}.cleanup-check:disabled{cursor:not-allowed;opacity:.45}
 @media(max-width:760px){main{padding:28px 16px 44px}.cards,.signal-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.chart-row{grid-template-columns:minmax(90px,150px) 1fr 58px;gap:8px}.panel{padding:17px}}
 @media(max-width:420px){.cards,.signal-grid{gap:8px}.card{padding:13px}.card strong{font-size:24px}.chart-row{grid-template-columns:1fr 54px}.chart-name{grid-column:1/-1}}
 </style>
 </head>
 <body>
 <main>
-<header><div class="eyebrow">Local snapshot</div><h1>Copilot Skill Usage</h1>
+<header><div class="eyebrow">Local snapshot</div><h1>Agent Skill Usage</h1>
 <p class="lede">Observed skill-load metadata, support-file follow-through, static quality checks, and evaluation scores alongside the inventory scanned when this dashboard was generated.</p></header>
 <div class="view-tabs" id="view-tabs" role="tablist" focusgroup="tablist nomemory" aria-label="View">
 <button type="button" role="tab" id="tab-dashboard" data-tab="dashboard" aria-selected="true" focusgroupstart>Dashboard</button>
@@ -415,7 +439,7 @@ button{font:inherit;color:var(--ink);background:var(--paper);border:1px solid va
 <span class="control-label">Time range</span><button type="button" data-range="30d" aria-pressed="true">Last 30 days</button><button type="button" data-range="all" aria-pressed="false">All recorded history</button>
 </div>
 <div class="control-group" id="filter-control" role="group" aria-label="Skill filter">
-<span class="control-label">Show</span><button type="button" data-filter="all" aria-pressed="true">All skills</button><button type="button" data-filter="observed" aria-pressed="false">Observed</button><button type="button" data-filter="not-observed" aria-pressed="false">Not observed</button><button type="button" data-filter="needs-attention" aria-pressed="false">Needs attention</button><button type="button" data-filter="evaluated" aria-pressed="false">Evaluated</button><button type="button" data-filter="missing-evals" aria-pressed="false">Missing evals</button><button type="button" data-filter="non-builtin" aria-pressed="false">Exclude built-in</button><button type="button" data-filter="unmatched" aria-pressed="false">Unmatched loads</button>
+<span class="control-label">Show</span><button type="button" data-filter="all" aria-pressed="true">All skills</button><button type="button" data-filter="observed" aria-pressed="false">Observed</button><button type="button" data-filter="not-observed" aria-pressed="false">Not observed</button><button type="button" data-filter="needs-attention" aria-pressed="false">Needs attention</button><button type="button" data-filter="cleanup-candidates" aria-pressed="false">Cleanup candidates</button><button type="button" data-filter="evaluated" aria-pressed="false">Evaluated</button><button type="button" data-filter="missing-evals" aria-pressed="false">Missing evals</button><button type="button" data-filter="non-builtin" aria-pressed="false">Exclude built-in</button><button type="button" data-filter="unmatched" aria-pressed="false">Unmatched loads</button>
 </div></div>
 <div class="tab-panels" id="tab-panels">
 <div id="panel-dashboard" role="tabpanel" aria-labelledby="tab-dashboard">
@@ -430,7 +454,8 @@ button{font:inherit;color:var(--ink);background:var(--paper);border:1px solid va
 <section class="panel"><h2>Loads by skill</h2><p class="panel-intro">Each bar is split by load source. Every current inventory skill is included, including zero-load skills.</p>
 <div class="legend" aria-label="Load source legend"><span><i class="swatch agent-read"></i>Agent read</span><span><i class="swatch user-slash"></i>User slash</span><span><i class="swatch skill-tool"></i>Skill tool</span></div><div id="chart" class="chart"></div><p id="empty-filtered-chart" class="empty" hidden>No inventoried skills match this filter.</p></section>
 <section class="panel"><h2>Skill details</h2><p class="panel-intro">Not observed means no loads were recorded in the selected range; it does not mean a skill is unnecessary. Eval scores show with-skill pass rate and lift over baseline.</p>
-<div class="table-scroll"><table><thead><tr><th>Skill</th><th>Copies</th><th>Inventory sources</th><th>Agent read</th><th>User slash</th><th>Skill tool</th><th>Total</th><th>Sessions</th><th>Last load</th><th>Follow-through</th><th>Quality</th><th>Eval score</th><th>Benefit</th><th>Usefulness</th><th>Status</th></tr></thead><tbody id="skills-table"></tbody></table></div><p id="empty-filtered-table" class="empty" hidden>No inventoried skills match this filter.</p></section>
+<div id="cleanup-bar" class="cleanup-bar" aria-label="Skill cleanup helper"><span id="cleanup-count" class="note">0 selected for cleanup</span><button type="button" id="select-candidates-btn">Select cleanup candidates</button><button type="button" id="clear-selection-btn">Clear</button><code id="cleanup-command" class="cleanup-cmd">Select skills below to build a removal command.</code><button type="button" id="copy-cleanup-btn" disabled>Copy command</button><span id="copy-cleanup-status" class="note" aria-live="polite"></span></div>
+<div class="table-scroll"><table><thead><tr><th>Select</th><th>Skill</th><th>Copies</th><th>Inventory sources</th><th>Agent read</th><th>User slash</th><th>Skill tool</th><th>Total</th><th>Sessions</th><th>Last load</th><th>Signals</th><th>Follow-through</th><th>Quality</th><th>Eval score</th><th>Benefit</th><th>Usefulness</th><th>Status</th></tr></thead><tbody id="skills-table"></tbody></table></div><p id="empty-filtered-table" class="empty" hidden>No inventoried skills match this filter.</p></section>
 <section id="unmatched-section" class="panel"><h2>Unmatched loads</h2><p class="panel-intro">An unmatched name has no current inventory match. It may have been removed, renamed, or be outside scanned locations; historical inventory snapshots are not retained, so the cause is unknown.</p>
 <div class="table-scroll"><table class="unmatched-table"><thead><tr><th>Recorded skill name</th><th>Loads</th><th>Load sources</th><th>Last seen</th></tr></thead><tbody id="unmatched-table"></tbody></table></div><p id="empty-unmatched" class="empty" hidden>No unmatched loads in this range.</p></section>
 </div>
@@ -460,6 +485,7 @@ let selectedTab = "dashboard";
 let selectedAgent = "all";
 let selectedRange = "30d";
 let selectedFilter = "all";
+let selectedCleanup = new Set();
 const hasFocusgroup = Object.hasOwn(HTMLElement.prototype, "focusGroup");
 const tabListEl = document.getElementById("view-tabs");
 const tabButtons = Array.from(tabListEl.querySelectorAll('[role="tab"]'));
@@ -552,6 +578,73 @@ function usefulnessCell(row, u) {
     row.appendChild(td);
 }
 
+function signalsCell(row, skill) {
+    const td = element("td");
+    const box = element("div", "signal-badges");
+    if (skill.autoRate !== null && skill.autoRate !== undefined) {
+        const autoBadge = element("span", "status", "Auto " + Math.round(skill.autoRate * 100) + "%");
+        autoBadge.title = "Autonomous load share (agent-read + skill-tool)";
+        box.appendChild(autoBadge);
+    }
+    if (skill.manualHeavy) {
+        const mh = element("span", "status warning", "Manual-heavy");
+        mh.title = "Mostly manual /slash loads (< 20% auto across >= 5 loads)";
+        box.appendChild(mh);
+    }
+    if (skill.agentSkew) {
+        const skew = element("span", "status warning", "Agent skew");
+        skew.title = "0 loads on active agents: " + (skill.skewedAgents || []).join(", ");
+        box.appendChild(skew);
+    }
+    if (skill.copyDrift === "diverged") {
+        const div = element("span", "status warning", "Diverged");
+        div.title = "Duplicate copies have differing contents";
+        box.appendChild(div);
+    }
+    if (skill.cleanupCandidate) {
+        const cc = element("span", "status info", "Cleanup");
+        cc.title = "Cleanup reasons: " + (skill.cleanupReasons || []).join(", ");
+        box.appendChild(cc);
+    }
+    if (box.childElementCount === 0) {
+        td.textContent = "—";
+    } else {
+        td.appendChild(box);
+    }
+    row.appendChild(td);
+}
+
+function quoteSkillArg(name) {
+    return /^[A-Za-z0-9._-]+$/.test(name) ? name : "'" + name.replace(/'/g, "'\"'\"'") + "'";
+}
+
+function getCurrentView() {
+    const agentRanges = (dashboardData.agents && dashboardData.agents[selectedAgent]) || dashboardData.ranges;
+    return agentRanges[selectedRange];
+}
+
+function updateCleanupBar(view) {
+    const removableNames = new Set((view.skills || []).filter(s => s.removable).map(s => s.name));
+    for (const name of Array.from(selectedCleanup)) {
+        if (!removableNames.has(name)) selectedCleanup.delete(name);
+    }
+    const chosen = (view.skills || []).filter(s => selectedCleanup.has(s.name)).map(s => s.name);
+    document.getElementById("cleanup-count").textContent = chosen.length + " selected for cleanup";
+    const cmdEl = document.getElementById("cleanup-command");
+    const copyBtn = document.getElementById("copy-cleanup-btn");
+    if (chosen.length) {
+        cmdEl.textContent = "python3 skill_usage.py remove " + chosen.map(quoteSkillArg).join(" ");
+        copyBtn.disabled = false;
+    } else {
+        cmdEl.textContent = "Select skills below to build a removal command.";
+        copyBtn.disabled = true;
+    }
+    const candidateCount = (view.skills || []).filter(s => s.cleanupCandidate).length;
+    document.getElementById("select-candidates-btn").disabled = candidateCount === 0;
+    document.getElementById("clear-selection-btn").disabled = chosen.length === 0;
+    document.getElementById("copy-cleanup-status").textContent = "";
+}
+
 function render() {
     const agentRanges = (dashboardData.agents && dashboardData.agents[selectedAgent]) || dashboardData.ranges;
     const view = agentRanges[selectedRange];
@@ -577,10 +670,12 @@ function render() {
     const skills = selectedFilter === "observed" ? view.skills.filter(skill => skill.observed)
         : selectedFilter === "not-observed" ? view.skills.filter(skill => !skill.observed)
         : selectedFilter === "needs-attention" ? view.skills.filter(skill => skill.needsAttention)
+        : selectedFilter === "cleanup-candidates" ? view.skills.filter(skill => skill.cleanupCandidate)
         : selectedFilter === "evaluated" ? view.skills.filter(skill => skill.eval !== null && skill.eval !== undefined)
         : selectedFilter === "missing-evals" ? view.skills.filter(skill => skill.usefulnessScore ? (skill.usefulnessScore.evalStatus === "missing" || skill.usefulnessScore.evalStatus === "invalid") : !skill.eval)
         : selectedFilter === "non-builtin" ? view.skills.filter(skill => !skill.sources.every(s => s.startsWith("builtin:")))
         : selectedFilter === "unmatched" ? [] : view.skills;
+    updateCleanupBar(view);
     const chart = document.getElementById("chart");
     chart.replaceChildren();
     const table = document.getElementById("skills-table");
@@ -606,6 +701,24 @@ function render() {
         chart.appendChild(chartRow);
 
         const tr = element("tr");
+        const selectTd = element("td");
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.className = "cleanup-check";
+        cb.setAttribute("aria-label", "Select " + skill.name + " for cleanup");
+        if (!skill.removable) {
+            cb.disabled = true;
+            cb.title = "Managed by plugin/built-in; uninstall via its owning agent/plugin";
+        } else {
+            cb.checked = selectedCleanup.has(skill.name);
+            cb.addEventListener("change", () => {
+                if (cb.checked) selectedCleanup.add(skill.name);
+                else selectedCleanup.delete(skill.name);
+                updateCleanupBar(getCurrentView());
+            });
+        }
+        selectTd.appendChild(cb);
+        tr.appendChild(selectTd);
         cell(tr, skill.name);
         cell(tr, skill.copyCount, "num");
         cell(tr, skill.sources.join(", "), "source-tags");
@@ -613,6 +726,7 @@ function render() {
         cell(tr, skill.total, "num");
         cell(tr, skill.sessions, "num");
         cell(tr, skill.last ? skill.last.slice(0, 10) : "—");
+        signalsCell(tr, skill);
         followCell(tr, skill.followthrough);
         qualityCell(tr, skill.quality);
         const ev = skill.eval;
@@ -683,7 +797,8 @@ function renderReport(view) {
     document.getElementById("empty-report-idle").hidden = idleSkills.length > 0;
 
     for (const dup of rep.duplicates || []) {
-        dupesList.appendChild(element("li", "", dup.name + " (" + dup.copyCount + " copies: " + dup.sources.join(", ") + ")"));
+        const driftSuffix = dup.copyDrift ? " — " + dup.copyDrift : "";
+        dupesList.appendChild(element("li", "", dup.name + " (" + dup.copyCount + " copies: " + dup.sources.join(", ") + ")" + driftSuffix));
     }
     document.getElementById("empty-report-dupes").hidden = (rep.duplicates || []).length > 0;
 
@@ -783,6 +898,29 @@ for (const button of document.querySelectorAll("[data-filter]")) {
         render();
     });
 }
+document.getElementById("select-candidates-btn").addEventListener("click", () => {
+    const view = getCurrentView();
+    for (const skill of view.skills || []) {
+        if (skill.cleanupCandidate && skill.removable) selectedCleanup.add(skill.name);
+    }
+    render();
+});
+document.getElementById("clear-selection-btn").addEventListener("click", () => {
+    selectedCleanup.clear();
+    render();
+});
+document.getElementById("copy-cleanup-btn").addEventListener("click", async () => {
+    const text = document.getElementById("cleanup-command").textContent || "";
+    const status = document.getElementById("copy-cleanup-status");
+    try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(text);
+            status.textContent = "Copied.";
+            return;
+        }
+    } catch (err) {}
+    status.textContent = "Clipboard unavailable; copy command manually.";
+});
 selectTab("dashboard", false);
 </script>
 </body>
