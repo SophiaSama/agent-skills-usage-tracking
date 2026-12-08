@@ -72,7 +72,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertIn("alpha", html)
             self.assertIn("beta", html)
-            self.assertIn("Copilot Skill Usage Dashboard", html)
+            self.assertIn("Agent Skill Usage Dashboard", html)
             self.assertNotIn("private skill contents", html)
 
     def test_dashboard_uses_default_output_in_current_directory(self):

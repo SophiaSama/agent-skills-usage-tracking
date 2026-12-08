@@ -264,6 +264,74 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(rows["idle"]["usefulness_tier"], "")
         self.assertEqual(rows["idle"]["eval_nudge"], "")
 
+    def test_phase1_signals_auto_rate_agent_skew_copy_drift_and_title(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            a_dir = root / "a" / "shared-skill"
+            b_dir = root / "b" / "shared-skill"
+            a_dir.mkdir(parents=True)
+            b_dir.mkdir(parents=True)
+            (a_dir / "SKILL.md").write_text("---\nname: shared-skill\n---\nV1\n", encoding="utf-8")
+            (b_dir / "SKILL.md").write_text("---\nname: shared-skill\n---\nV2\n", encoding="utf-8")
+
+            copies = [
+                SkillCopy("shared-skill", str(a_dir / "SKILL.md"), "personal", ("claude", "codex", "pi")),
+                SkillCopy("shared-skill", str(b_dir / "SKILL.md"), "project", ("claude", "codex", "pi")),
+                SkillCopy("manual-skill", str(root / "m" / "SKILL.md"), "personal", ("claude",)),
+            ]
+            events = [
+                # Active agents in window: claude and codex (pi has no events, so excluded from skew)
+                {"type": "session", "ts": ts(2), "session_id": "sc1", "agent": "codex", "workspace": "w"},
+                {"type": "load", "ts": ts(2), "session_id": "s1", "agent": "claude", "skill": "shared-skill", "source": "agent-read"},
+                {"type": "load", "ts": ts(2), "session_id": "s2", "agent": "claude", "skill": "shared-skill", "source": "agent-read"},
+                {"type": "load", "ts": ts(2), "session_id": "s3", "agent": "claude", "skill": "shared-skill", "source": "agent-read"},
+                {"type": "load", "ts": ts(2), "session_id": "s4", "agent": "claude", "skill": "shared-skill", "source": "agent-read"},
+                {"type": "load", "ts": ts(2), "session_id": "s5", "agent": "claude", "skill": "shared-skill", "source": "skill-tool"},
+                # manual-skill: 5 slash loads, 0 auto loads -> auto_rate 0.0 -> manual-heavy
+                *[
+                    {"type": "load", "ts": ts(1), "session_id": f"ms{i}", "agent": "claude", "skill": "manual-skill", "source": "user-slash"}
+                    for i in range(5)
+                ],
+            ]
+
+            summary = report.summarize(events, copies, NOW, 30)
+            by_name = rows_by_name(summary)
+
+            shared = by_name["shared-skill"]
+            self.assertEqual(shared.copy_drift, "diverged")
+            self.assertEqual(shared.auto_rate, 1.0)
+            self.assertFalse(shared.manual_heavy)
+            self.assertTrue(shared.agent_skew)
+            self.assertEqual(shared.skewed_agents, ["codex"])
+
+            manual = by_name["manual-skill"]
+            self.assertEqual(manual.auto_rate, 0.0)
+            self.assertTrue(manual.manual_heavy)
+
+            md = report.render(summary, 30, 20)
+            self.assertIn("# All agents skill load report", md)
+            self.assertIn("- shared-skill (2 copies: personal, project) — diverged", md)
+            self.assertIn("## Trigger & parity signals", md)
+            self.assertIn("- manual-skill: manual-heavy (0% auto, 0/5 loads)", md)
+            self.assertIn("- shared-skill: agent-skew (0 loads on codex)", md)
+            self.assertIn("- shared-skill: diverged copies (2 copies: personal, project)", md)
+
+            csv_out = root / "signals.csv"
+            report.write_csv(summary, csv_out, False)
+            with open(csv_out, newline="", encoding="utf-8") as fh:
+                reader = csv.DictReader(fh)
+                self.assertEqual(
+                    reader.fieldnames[-4:],
+                    ["last_eval", "usefulness_score", "usefulness_tier", "eval_nudge"],
+                )
+                for col in ("auto_rate", "manual_heavy", "copy_drift", "agent_skew"):
+                    self.assertIn(col, reader.fieldnames)
+                csv_rows = {row["skill"]: row for row in reader}
+            self.assertEqual(csv_rows["manual-skill"]["auto_rate"], "0.0")
+            self.assertEqual(csv_rows["manual-skill"]["manual_heavy"], "true")
+            self.assertEqual(csv_rows["shared-skill"]["copy_drift"], "diverged")
+            self.assertEqual(csv_rows["shared-skill"]["agent_skew"], "codex")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -29,7 +29,7 @@ A current skill copy with no recorded loads in the coverage window. Says nothing
 _Avoid_: Unused, never used, unnecessary, dead
 
 **Review candidate**:
-A skill that is not observed after the coverage window meets the minimum size (30 days and 20 sessions by default).
+A skill that is not observed after the coverage window meets the minimum size (30 days and 20 sessions by default); one signal used to identify a cleanup candidate.
 _Avoid_: Removal candidate
 
 **Coverage window**:
@@ -63,3 +63,19 @@ _Avoid_: Grade, rank
 **Stale eval**:
 A recorded eval result whose stored `evals_digest` (SHA-256 of the eval suite file) no longer matches the current `evals.json` on disk, zeroing rigor and efficacy until the eval suite is re-run.
 _Avoid_: Expired eval, failed eval
+
+**Cleanup candidate**:
+A removable (`personal` or `project`) skill copy flagged for cleanup review due to being a review candidate, having a fresh low-benefit eval, or showing low follow-through; never flagged solely for missing an eval.
+_Avoid_: Unwanted skill, dead skill, Tier D
+
+**Archived skill copy**:
+A skill copy moved out of active agent discovery directories into local archive storage with its original location recorded so it can be restored.
+_Avoid_: Deleted skill, disabled skill
+
+**Copy drift**:
+Whether multiple physical copies of the same skill name have matching (`identical`) or differing (`diverged`) contents.
+_Avoid_: Duplicate mismatch, stale copy
+
+**Auto-trigger rate**:
+The share of a skill's recorded loads initiated autonomously by agents (`agent-read` and `skill-tool`) rather than explicitly via `user-slash`.
+_Avoid_: Trigger score, autonomy score

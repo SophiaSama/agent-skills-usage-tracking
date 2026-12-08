@@ -446,6 +446,97 @@ class DashboardDataTests(unittest.TestCase):
             self.assertNotIn(str(root), html)
             self.assertNotIn('</script><script>alert("xss")', html)
 
+    def test_dashboard_phase1_signals_cleanup_filter_and_command_builder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            a_dir = root / "a" / "shared-skill"
+            b_dir = root / "b" / "shared-skill"
+            idle_dir = root / "a" / "idle-personal"
+            plugin_dir = root / "plug" / "idle-plugin"
+            for d, content in (
+                (a_dir, "---\nname: shared-skill\ndescription: Use when testing shared skill A.\n---\nA\n"),
+                (b_dir, "---\nname: shared-skill\ndescription: Use when testing shared skill B.\n---\nB\n"),
+                (idle_dir, "---\nname: idle-personal\ndescription: Use when testing idle personal.\n---\nI\n"),
+                (plugin_dir, "---\nname: idle-plugin\ndescription: Use when testing idle plugin.\n---\nP\n"),
+            ):
+                d.mkdir(parents=True)
+                (d / "SKILL.md").write_text(content, encoding="utf-8")
+
+            copies = [
+                SkillCopy("shared-skill", str(a_dir / "SKILL.md"), "personal", ("claude", "codex")),
+                SkillCopy("shared-skill", str(b_dir / "SKILL.md"), "project", ("claude", "codex")),
+                SkillCopy("idle-personal", str(idle_dir / "SKILL.md"), "personal", ("claude",)),
+                SkillCopy("idle-plugin", str(plugin_dir / "SKILL.md"), "plugin:team/p", ("claude",)),
+            ]
+            events = [
+                {"type": "session", "ts": (NOW - timedelta(days=5)).isoformat(), "session_id": "s0", "agent": "codex"},
+                *[
+                    {
+                        "type": "load",
+                        "ts": (NOW - timedelta(days=1)).isoformat(),
+                        "session_id": f"s{i}",
+                        "agent": "claude",
+                        "skill": "shared-skill",
+                        "source": "user-slash",
+                    }
+                    for i in range(1, 6)
+                ],
+            ]
+
+            data = dashboard.build_dashboard_data(events, copies, NOW, min_days=3, min_sessions=1)
+            recent = data["ranges"]["30d"]
+            self.assertEqual(
+                recent["signalSummary"],
+                {
+                    "manualHeavySkills": 1,
+                    "agentSkewSkills": 1,
+                    "divergedDuplicateSkills": 1,
+                    "cleanupCandidateSkills": 1,
+                },
+            )
+            by_name = {s["name"]: s for s in recent["skills"]}
+
+            shared = by_name["shared-skill"]
+            self.assertEqual(shared["autoRate"], 0.0)
+            self.assertTrue(shared["manualHeavy"])
+            self.assertEqual(shared["copyDrift"], "diverged")
+            self.assertTrue(shared["agentSkew"])
+            self.assertEqual(shared["skewedAgents"], ["codex"])
+            self.assertTrue(shared["removable"])
+            self.assertFalse(shared["cleanupCandidate"])
+            self.assertTrue(shared["needsAttention"])
+
+            idle_p = by_name["idle-personal"]
+            self.assertTrue(idle_p["removable"])
+            self.assertTrue(idle_p["cleanupCandidate"])
+            self.assertEqual(idle_p["cleanupReasons"], ["review-candidate"])
+
+            idle_plug = by_name["idle-plugin"]
+            self.assertFalse(idle_plug["removable"])
+            self.assertFalse(idle_plug["cleanupCandidate"])
+            self.assertEqual(idle_plug["cleanupReasons"], ["review-candidate"])
+
+            self.assertEqual(
+                recent["report"]["duplicates"],
+                [
+                    {
+                        "name": "shared-skill",
+                        "copyCount": 2,
+                        "sources": ["personal", "project"],
+                        "copyDrift": "diverged",
+                    }
+                ],
+            )
+
+            html = dashboard.render_html(data)
+            self.assertIn("Agent Skill Usage Dashboard", html)
+            self.assertIn('data-filter="cleanup-candidates"', html)
+            self.assertIn('id="cleanup-bar"', html)
+            self.assertIn("python3 skill_usage.py remove ", html)
+            self.assertIn("Managed by plugin/built-in", html)
+            self.assertNotIn("SKILL.md", html)
+            self.assertNotIn(str(root), html)
+
 
 if __name__ == "__main__":
     unittest.main()

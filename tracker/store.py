@@ -28,6 +28,13 @@ def default_evals_dir() -> Path:
     return default_data_dir().parent / "evals"
 
 
+def default_archive_dir(data_dir: Path | None = None) -> Path:
+    override = os.environ.get("SKILL_USAGE_ARCHIVE")
+    if override:
+        return Path(override)
+    return (data_dir or default_data_dir()).parent / "archive"
+
+
 def _append_jsonl(prefix: str, record: dict, data_dir: Path | None = None) -> None:
     base = data_dir or default_data_dir()
     base.mkdir(parents=True, exist_ok=True)
